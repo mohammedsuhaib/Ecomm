@@ -192,6 +192,7 @@ a:hover {
 .search-form {
   display: flex;
   width: 100%;
+  position: relative;
 }
 .search-form input {
   flex: 1;
@@ -215,6 +216,49 @@ a:hover {
 }
 .search-form button:hover {
   background: #14471a; /* darker step of --green-dark */
+}
+.search-suggestions {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  margin: 0;
+  padding: 0.25rem 0;
+  list-style: none;
+  max-height: 60vh;
+  overflow-y: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+}
+.search-suggestions a {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.5rem 0.75rem;
+  color: var(--text);
+}
+.search-suggestions li:hover,
+.search-suggestions li[aria-selected='true'] {
+  background: var(--green-light);
+}
+.suggestion-thumb {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: 6px;
+  font-size: 1.4rem;
+}
+.suggestion-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.suggestion-name {
+  flex: 1;
+  min-width: 0;
 }
 
 /* ---- Sections ---- */
