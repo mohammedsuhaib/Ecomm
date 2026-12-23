@@ -61,7 +61,8 @@
   },
   "searchBar": {
     "placeholder": "ದಿನಸಿ ಹುಡುಕಿ…",
-    "ariaInput": "ಉತ್ಪನ್ನಗಳನ್ನು ಹುಡುಕಿ"
+    "ariaInput": "ಉತ್ಪನ್ನಗಳನ್ನು ಹುಡುಕಿ",
+    "seeAll": "“{q}” ಗಾಗಿ ಎಲ್ಲಾ ಫಲಿತಾಂಶಗಳನ್ನು ನೋಡಿ"
   },
   "accountIndicator": {
     "ariaYourAccount": "ನಿಮ್ಮ ಖಾತೆ",

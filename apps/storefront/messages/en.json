@@ -61,7 +61,8 @@
   },
   "searchBar": {
     "placeholder": "Search for groceries…",
-    "ariaInput": "Search products"
+    "ariaInput": "Search products",
+    "seeAll": "See all results for “{q}”"
   },
   "accountIndicator": {
     "ariaYourAccount": "Your account",
