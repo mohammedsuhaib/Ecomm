@@ -1,0 +1,25 @@
+apps/storefront/messages/kn.json
+  s_501bae5dfd931e::t_348dfe630f305e 64-65
+apps/storefront/app/globals.css
+  s_501bae5dfd931e::t_348dfe630f305e 158,183-225
+apps/storefront/app/components/SearchBar.tsx
+  s_501bae5dfd931e::t_348dfe630f305e 3,5-16,19-21,28-32,41-83,86,89-111,115,119-124,127-134,139-174
+apps/storefront/messages/en.json
+  s_501bae5dfd931e::t_348dfe630f305e 64-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.20",
+  "base_commit_sha": "b9b2294464d248543ca0c13cbee69429248b86b7",
+  "prompts": {},
+  "sessions": {
+    "s_501bae5dfd931e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "53330add-373d-4fd3-b0c2-507d31d16cd9",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "Mohammed Suhaib <mohammed.suhaib@boomi.com>"
+    }
+  }
+}
