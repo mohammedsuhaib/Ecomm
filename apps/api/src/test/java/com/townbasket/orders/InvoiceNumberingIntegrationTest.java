@@ -10,8 +10,12 @@ import com.townbasket.catalog.CatalogService;
 import com.townbasket.catalog.ProductDto;
 import com.townbasket.catalog.ProductVariantDto;
 import com.townbasket.identity.AuthService;
+import com.townbasket.identity.CreateDeliveryAgentRequest;
 import com.townbasket.identity.PhoneVerifyRequest;
 import com.townbasket.payments.PaymentMethod;
+import com.townbasket.serviceability.ServiceabilityService;
+import com.townbasket.serviceability.StoreDto;
+import com.townbasket.serviceability.StoreUpdateRequest;
 import com.townbasket.shared.BusinessRuleException;
 import com.townbasket.shared.ResourceNotFoundException;
 import java.math.BigDecimal;
@@ -45,6 +49,21 @@ class InvoiceNumberingIntegrationTest extends AbstractIntegrationTest {
     @Autowired CartService cartService;
     @Autowired CatalogService catalogService;
     @Autowired AuthService authService;
+    @Autowired ServiceabilityService serviceabilityService;
+
+    /**
+     * A rider to pin a delivery on. DELIVERED requires an assigned agent — the
+     * delivery and any cash collected are booked against them — so even a test
+     * about invoice numbers has to walk the real flow. The email is unique per
+     * call because the Testcontainers database is a shared singleton and
+     * {@code deliver()} runs more than once per test run.
+     */
+    private Long newRider() {
+        return authService.createDeliveryAgent(new CreateDeliveryAgentRequest(
+                "Invoice Rider",
+                "invoice-rider-" + System.nanoTime() + "@townbasket.local",
+                "password123")).id();
+    }
 
     // ---- order code --------------------------------------------------------
 
@@ -118,6 +137,61 @@ class InvoiceNumberingIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void theGstinIsSnapshottedAtIssueAndSurvivesLaterEdits() {
+        // The store's GSTIN is a setting staff can change, and the invoice PDF
+        // is re-rendered on every download. Without a snapshot, editing the
+        // GSTIN would silently reprint every past invoice under the new
+        // registration — so the number is stamped on the order when the invoice
+        // is issued, and stays put.
+        String originalGstin = currentGstin();
+        try {
+            setGstin("29AAPFU0939F1ZV");
+
+            Long customer = customer("9991110009");
+            OrderDto order = place(customer, "inv-key-gstin");
+            UUID token = UUID.fromString(order.trackingToken());
+
+            // Nothing is stamped before an invoice exists.
+            assertThat(order.invoiceGstin()).isNull();
+
+            deliver(order, customer);
+            OrderDto issued = orderService.issueInvoice(token, customer);
+            assertThat(issued.invoiceGstin()).isEqualTo("29AAPFU0939F1ZV");
+
+            // The store re-registers (or a typo is corrected) afterwards.
+            setGstin("27AAPFU0939F1ZV");
+
+            // The issued invoice is unchanged, on a re-issue and a plain read
+            // alike — both feed the same PDF renderer.
+            assertThat(orderService.issueInvoice(token, customer).invoiceGstin())
+                    .isEqualTo("29AAPFU0939F1ZV");
+            assertThat(orderService.getOrderByToken(token, customer).orElseThrow().invoiceGstin())
+                    .isEqualTo("29AAPFU0939F1ZV");
+
+            // A NEW invoice picks up the current registration.
+            OrderDto later = place(customer, "inv-key-gstin-2");
+            deliver(later, customer);
+            assertThat(orderService
+                    .issueInvoice(UUID.fromString(later.trackingToken()), customer).invoiceGstin())
+                    .isEqualTo("27AAPFU0939F1ZV");
+        } finally {
+            setGstin(originalGstin);
+        }
+    }
+
+    private String currentGstin() {
+        return serviceabilityService.activeStore().orElseThrow().gstin();
+    }
+
+    /** Edit only the GSTIN, leaving the rest of the shared store row alone. */
+    private void setGstin(String gstin) {
+        StoreDto s = serviceabilityService.activeStore().orElseThrow();
+        serviceabilityService.updateStore(new StoreUpdateRequest(
+                s.name(), s.address(), s.lat(), s.lng(), s.deliveryRadiusMeters(),
+                s.openingTime(), s.closingTime(), s.minOrderValue(), s.supportPhone(), gstin));
+    }
+
+    @Test
     void theSeriesIsConsecutiveWithinItsFinancialYear() {
         Long customer = customer("9991110004");
         OrderDto first = place(customer, "inv-key-2");
@@ -155,6 +229,11 @@ class InvoiceNumberingIntegrationTest extends AbstractIntegrationTest {
         orderService.transition(id, new TransitionRequest("PACKING", null, null));
         assertRefusedBeforeDelivery(token, customer);
 
+        // Bagged on the counter: packed is not handed over either.
+        orderService.transition(id, new TransitionRequest("READY_FOR_DELIVERY", null, null));
+        assertRefusedBeforeDelivery(token, customer);
+
+        orderService.assignAgent(id, newRider());
         orderService.transition(id, new TransitionRequest("OUT_FOR_DELIVERY", null, null));
         assertRefusedBeforeDelivery(token, customer);
 
@@ -231,6 +310,8 @@ class InvoiceNumberingIntegrationTest extends AbstractIntegrationTest {
         Long id = order.id();
         orderService.transition(id, new TransitionRequest("CONFIRMED", null, null));
         orderService.transition(id, new TransitionRequest("PACKING", null, null));
+        orderService.transition(id, new TransitionRequest("READY_FOR_DELIVERY", null, null));
+        orderService.assignAgent(id, newRider());
         orderService.transition(id, new TransitionRequest("OUT_FOR_DELIVERY", null, null));
         // The OTP reaches the customer only at OUT_FOR_DELIVERY, and only the owner.
         String otp = orderService.getOrderByToken(UUID.fromString(order.trackingToken()), ownerId)

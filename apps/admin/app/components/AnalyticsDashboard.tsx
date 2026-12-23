@@ -2,13 +2,21 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import {
+  exportSalesReport,
   getAnalyticsSummary,
+  getCustomerStats,
   getDailySummary,
   getLowStockItems,
   getTopProducts,
   AuthRequiredError,
 } from '@/app/lib/api';
-import type { AnalyticsSummary, DailySummary, LowStockItem, TopProduct } from '@/app/lib/types';
+import type {
+  AnalyticsSummary,
+  CustomerStats,
+  DailySummary,
+  LowStockItem,
+  TopProduct,
+} from '@/app/lib/types';
 import { useAuth } from './AuthProvider';
 
 function fmt(n: number) {
@@ -26,6 +34,15 @@ const PERIOD_OPTIONS = [
   { label: '90 days', days: 90 },
 ];
 
+function isoDate(d: Date) {
+  return d.toISOString().slice(0, 10);
+}
+function daysAgo(days: number) {
+  const d = new Date();
+  d.setDate(d.getDate() - days);
+  return isoDate(d);
+}
+
 export default function AnalyticsDashboard() {
   const { refresh: refreshAuth } = useAuth();
   const [period, setPeriod] = useState(30);
@@ -34,29 +51,61 @@ export default function AnalyticsDashboard() {
   const [daily, setDaily] = useState<DailySummary[]>([]);
   const [topProducts, setTopProducts] = useState<TopProduct[]>([]);
   const [lowStock, setLowStock] = useState<LowStockItem[]>([]);
+  const [customers, setCustomers] = useState<CustomerStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [reportFrom, setReportFrom] = useState(() => daysAgo(30));
+  const [reportTo, setReportTo] = useState(() => isoDate(new Date()));
+  const [exporting, setExporting] = useState<'xlsx' | 'pdf' | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const handleExport = useCallback(
+    async (format: 'xlsx' | 'pdf') => {
+      setExporting(format);
+      setExportError(null);
+      try {
+        await exportSalesReport(reportFrom, reportTo, format);
+      } catch (err) {
+        if (err instanceof AuthRequiredError) {
+          refreshAuth();
+        } else {
+          setExportError('Couldn’t generate the report. Check the date range and try again.');
+        }
+      } finally {
+        setExporting(null);
+      }
+    },
+    [reportFrom, reportTo, refreshAuth],
+  );
 
   const load = useCallback(
     async (days: number) => {
       setLoading(true);
       setError(null);
       try {
-        const [s, d, tp, ls] = await Promise.all([
+        const [s, d, tp, ls, cs] = await Promise.all([
           getAnalyticsSummary(),
           getDailySummary(1, days),
           getTopProducts(1, days, 10),
           getLowStockItems(),
+          // Not essential: if only this call fails (an older API, say), the
+          // rest of the dashboard should still load, so it settles to null.
+          getCustomerStats(1, days).catch((err) => {
+            if (err instanceof AuthRequiredError) throw err;
+            return null;
+          }),
         ]);
         setSummary(s);
         setDaily(d);
         setTopProducts(tp);
         setLowStock(ls);
+        setCustomers(cs);
       } catch (err) {
         if (err instanceof AuthRequiredError) {
           refreshAuth();
         } else {
-          setError('Could not load analytics. Check the API connection.');
+          setError('Couldn’t load analytics. Check the API connection.');
         }
       } finally {
         setLoading(false);
@@ -71,7 +120,11 @@ export default function AnalyticsDashboard() {
 
   const maxRevenue = daily.length ? Math.max(...daily.map((d) => d.revenue), 1) : 1;
   // Period totals derived from the daily series (already carries per-day COGS).
+  // Every tile that names a range reads from HERE, because `daily` is the one
+  // thing the 7/30/90 filter actually refetches — the summary endpoint is
+  // today-and-now only. A range tile fed from `summary` looks live and isn't.
   const periodRevenue = daily.reduce((sum, d) => sum + d.revenue, 0);
+  const periodOrders = daily.reduce((sum, d) => sum + d.orders, 0);
   const periodGrossProfit = daily.reduce((sum, d) => sum + d.grossProfit, 0);
 
   return (
@@ -91,6 +144,47 @@ export default function AnalyticsDashboard() {
         ))}
         {loading && <span className="muted" style={{ marginLeft: 'auto', fontSize: '0.82rem' }}>Loading…</span>}
       </div>
+
+      {/* GST sales report export — date range + xlsx/pdf, for filing/audit use. */}
+      <div className="analytics-export-row">
+        <span className="analytics-export-label">Sales report (GST):</span>
+        <label className="analytics-export-field">
+          From
+          <input
+            type="date"
+            value={reportFrom}
+            max={reportTo}
+            onChange={(e) => setReportFrom(e.target.value)}
+          />
+        </label>
+        <label className="analytics-export-field">
+          To
+          <input
+            type="date"
+            value={reportTo}
+            min={reportFrom}
+            max={isoDate(new Date())}
+            onChange={(e) => setReportTo(e.target.value)}
+          />
+        </label>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={exporting !== null}
+          onClick={() => void handleExport('xlsx')}
+        >
+          {exporting === 'xlsx' ? 'Exporting…' : 'Export .xlsx'}
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={exporting !== null}
+          onClick={() => void handleExport('pdf')}
+        >
+          {exporting === 'pdf' ? 'Exporting…' : 'Export .pdf'}
+        </button>
+      </div>
+      {exportError && <p className="order-error">{exportError}</p>}
 
       {error && <p className="order-error">{error}</p>}
 
@@ -113,21 +207,46 @@ export default function AnalyticsDashboard() {
             <div className="kpi-sub">active orders</div>
           </div>
           <div className="kpi-card">
-            <div className="kpi-label">Week Revenue</div>
-            <div className="kpi-value">{fmt(summary.weekRevenue)}</div>
-            <div className="kpi-sub">{summary.weekOrders} orders (7 days)</div>
+            <div className="kpi-label">Revenue ({period}d)</div>
+            <div className="kpi-value">{fmt(periodRevenue)}</div>
+            <div className="kpi-sub">{periodOrders} orders</div>
           </div>
           <div className="kpi-card kpi-card-profit">
             <div className="kpi-label">Gross Profit ({period}d)</div>
             <div className="kpi-value">{fmt(periodGrossProfit)}</div>
             <div className="kpi-sub">{pct(periodGrossProfit, periodRevenue)} margin · {fmt(periodRevenue)} revenue</div>
           </div>
+          {customers && (
+            <>
+              <div className="kpi-card">
+                <div className="kpi-label">Customers</div>
+                <div className="kpi-value">{customers.total}</div>
+                <div className="kpi-sub">
+                  {customers.newInPeriod} new in {period} days
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Customers who ordered</div>
+                <div className="kpi-value">{customers.withOrders}</div>
+                <div className="kpi-sub">
+                  {pct(customers.withOrders, customers.total)} of customers
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Repeat customers</div>
+                <div className="kpi-value">{customers.repeatCustomers}</div>
+                <div className="kpi-sub">
+                  {pct(customers.repeatCustomers, customers.withOrders)} of those who ordered
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
 
       {/* Daily revenue chart — full width */}
       <div className="analytics-card">
-        <h2 className="analytics-card-title">Revenue — last {period} days</h2>
+        <h2 className="analytics-card-title">Revenue, last {period} days</h2>
         {daily.length === 0 && !loading ? (
           <p className="muted" style={{ textAlign: 'center', padding: '1.5rem 0' }}>No orders in this period.</p>
         ) : (
@@ -158,7 +277,7 @@ export default function AnalyticsDashboard() {
             </div>
             {/* Screen-reader table alternative for the chart data. */}
             <table className="sr-only">
-              <caption>Daily revenue, orders and gross profit — last {period} days</caption>
+              <caption>Daily revenue, orders and gross profit for the last {period} days</caption>
               <thead>
                 <tr><th>Date</th><th>Revenue</th><th>Orders</th><th>Gross profit</th></tr>
               </thead>

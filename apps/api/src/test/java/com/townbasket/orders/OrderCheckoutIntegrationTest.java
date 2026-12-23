@@ -8,6 +8,7 @@ import com.townbasket.cart.CartDto;
 import com.townbasket.cart.CartService;
 import com.townbasket.catalog.CatalogService;
 import com.townbasket.catalog.ProductDto;
+import com.townbasket.catalog.ProductSort;
 import com.townbasket.catalog.ProductVariantDto;
 import com.townbasket.identity.AuthService;
 import com.townbasket.identity.CreateDeliveryAgentRequest;
@@ -105,6 +106,27 @@ class OrderCheckoutIntegrationTest extends AbstractIntegrationTest {
     /** Sign in (upsert) a CUSTOMER via the dev/fake phone verifier and return the user id. */
     private Long customer(String phone10) {
         return authService.phoneVerify(new PhoneVerifyRequest("dev:" + phone10)).user().id();
+    }
+
+    @Test
+    void anOrderRecordsTheShelfPriceAndReportsWhatTheCustomerSaved() {
+        ProductVariantDto variant = catalogService.listProducts(null, false, null, PageRequest.of(0, 200))
+                .content().stream()
+                .flatMap(p -> p.variants().stream())
+                .filter(v -> v.available() && v.availableStock() >= QTY * 4
+                        && v.sellingPrice().compareTo(BigDecimal.valueOf(120)) >= 0
+                        && v.mrp() != null && v.mrp().compareTo(v.sellingPrice()) > 0)
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("No seeded variant with a discount and enough stock"));
+
+        CartDto cart = cartWithValue(variant, QTY);
+        OrderDto order = orderService.placeOrder(request(cart.cartId(), PaymentMethod.COD), "savings-key-1", null);
+
+        // The MRP is snapshotted per line, and the order adds the gaps up.
+        assertThat(order.items()).singleElement().satisfies(i ->
+                assertThat(i.mrp()).isEqualByComparingTo(variant.mrp()));
+        assertThat(order.savings()).isEqualByComparingTo(
+                variant.mrp().subtract(variant.sellingPrice()).multiply(BigDecimal.valueOf(QTY)));
     }
 
     @Test
@@ -250,6 +272,7 @@ class OrderCheckoutIntegrationTest extends AbstractIntegrationTest {
         orderService.assignAgent(id, agentId);
         orderService.transition(id, new TransitionRequest("CONFIRMED", null, null));
         orderService.transition(id, new TransitionRequest("PACKING", null, null));
+        orderService.transition(id, new TransitionRequest("READY_FOR_DELIVERY", null, null));
         orderService.transition(id, new TransitionRequest("OUT_FOR_DELIVERY", null, null));
 
         // The OTP is exposed to the customer only now (OUT_FOR_DELIVERY) — and
@@ -270,6 +293,21 @@ class OrderCheckoutIntegrationTest extends AbstractIntegrationTest {
         // OrderDelivered is consumed by inventory (async, after commit) to COMMIT
         // the reservation: on_hand drops, so available stays reduced by 5.
         eventually(() -> assertThat(inventoryService.availability(variant.id())).isEqualTo(before - 5));
+
+        // catalog counts the same event: what was delivered now outranks the
+        // products nobody has bought. (Position, not an exact count — other
+        // tests in the shared database deliver too.)
+        eventually(() -> {
+            var popular = catalogService.listProducts(null, false, ProductSort.POPULAR, PageRequest.of(0, 200))
+                    .content();
+            int at = -1;
+            for (int i = 0; i < popular.size(); i++) {
+                if (popular.get(i).variants().stream().anyMatch(v -> v.id().equals(variant.id()))) {
+                    at = i;
+                }
+            }
+            assertThat(at).isGreaterThanOrEqualTo(0).isLessThan(popular.size() - 1);
+        });
 
         // The delivery shows up in the per-agent date-wise stats, with the
         // order's value summed in (>= because other tests may add deliveries).
@@ -292,6 +330,10 @@ class OrderCheckoutIntegrationTest extends AbstractIntegrationTest {
         Long id = order.id();
         orderService.transition(id, new TransitionRequest("CONFIRMED", null, null));
         orderService.transition(id, new TransitionRequest("PACKING", null, null));
+        orderService.transition(id, new TransitionRequest("READY_FOR_DELIVERY", null, null));
+        // DELIVERED needs an assigned rider — the cash is booked against them.
+        orderService.assignAgent(id, authService.createDeliveryAgent(new CreateDeliveryAgentRequest(
+                "Race Rider", "race-rider@townbasket.local", "password123")).id());
         orderService.transition(id, new TransitionRequest("OUT_FOR_DELIVERY", null, null));
         String otp = orderService.getOrderByToken(UUID.fromString(order.trackingToken()), customerId)
                 .orElseThrow().deliveryOtp();

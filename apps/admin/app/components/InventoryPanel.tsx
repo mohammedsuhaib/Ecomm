@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiError,
   correctStock,
+  exportInventoryValuation,
   getStockLevels,
   serverMessage,
   AuthRequiredError,
@@ -38,13 +39,13 @@ interface EditState {
  */
 function correctionError(err: unknown): string {
   if (err instanceof AuthRequiredError) {
-    return 'Session expired — please log in again.';
+    return 'Your session expired. Log in again.';
   }
   if (err instanceof ApiError && err.status === 0) {
-    return 'Could not reach the server. Check your connection.';
+    return 'Couldn’t reach the server. Check your connection.';
   }
   return (
-    serverMessage(err) ?? 'Could not save the correction. Please try again.'
+    serverMessage(err) ?? 'Couldn’t save the correction. Try again.'
   );
 }
 
@@ -57,6 +58,8 @@ export default function InventoryPanel() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [edit, setEdit] = useState<EditState | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const PAGE_SIZE = 100;
 
   // Monotonic request id: a slower response from a superseded keystroke must
@@ -84,7 +87,7 @@ export default function InventoryPanel() {
         if (err instanceof AuthRequiredError) {
           refreshAuth();
         } else {
-          setError('Could not load stock levels.');
+          setError('Couldn’t load stock levels.');
         }
       } finally {
         if (seq === reqSeq.current) setLoading(false);
@@ -147,14 +150,41 @@ export default function InventoryPanel() {
 
   const totalPages = Math.ceil(total / PAGE_SIZE);
 
+  const handleExportValuation = async () => {
+    setExporting(true);
+    setExportError(null);
+    try {
+      await exportInventoryValuation();
+    } catch (err) {
+      if (err instanceof AuthRequiredError) {
+        void refreshAuth();
+      } else {
+        setExportError('Couldn’t generate the inventory valuation. Try again.');
+      }
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <section className="inv-panel">
       <div className="inv-panel-head">
-        <h2 className="cat-panel-title">Stock Levels</h2>
-        <span className="muted" style={{ fontSize: '0.85rem' }}>
-          {search ? `${total} matching` : `${total} variants`}
-        </span>
+        <div className="inv-panel-title-group">
+          <h2 className="cat-panel-title">Stock Levels</h2>
+          <span className="muted" style={{ fontSize: '0.85rem' }}>
+            {search ? `${total} matching` : `${total} variants`}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={() => void handleExportValuation()}
+          disabled={exporting}
+        >
+          {exporting ? 'Exporting…' : 'Export valuation (.xlsx)'}
+        </button>
       </div>
+      {exportError && <p className="order-error">{exportError}</p>}
 
       <div className="prod-filters">
         <input
@@ -230,7 +260,7 @@ export default function InventoryPanel() {
                               min={edit.reserved}
                               title={
                                 edit.reserved > 0
-                                  ? `At least ${edit.reserved} — that many are reserved for open orders`
+                                  ? `At least ${edit.reserved}, since that many are reserved for open orders`
                                   : undefined
                               }
                               className="inv-count-input"
@@ -304,8 +334,24 @@ export default function InventoryPanel() {
               >
                 Previous
               </button>
-              <span>
-                Page {page + 1} of {totalPages}
+              <span className="prod-pager-status">
+                Page{' '}
+                {/* Same selector as the catalogue pager — jumping beats
+                    stepping when you are hunting one variant's stock. */}
+                <select
+                  className="prod-pager-select"
+                  value={page}
+                  disabled={loading}
+                  onChange={(e) => setPage(Number(e.target.value))}
+                  aria-label="Go to page"
+                >
+                  {Array.from({ length: totalPages }, (_, i) => (
+                    <option key={i} value={i}>
+                      {i + 1}
+                    </option>
+                  ))}
+                </select>{' '}
+                of {totalPages}
               </span>
               <button
                 type="button"

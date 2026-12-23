@@ -6,6 +6,7 @@ import { useTranslations } from 'next-intl';
 import { useEffect, useState } from 'react';
 import { useAuth } from '@/app/components/AuthProvider';
 import AddressManager from './AddressManager';
+import NotificationSettings from './NotificationSettings';
 import OrderHistory from './OrderHistory';
 import ProfileEditor from './ProfileEditor';
 
@@ -75,6 +76,14 @@ export default function AccountPage() {
         </div>
         <ProfileEditor user={user} />
       </section>
+
+      {/* The one notification control a customer can always reach — the order
+          page's only appears while an order is in flight, so there was nowhere
+          to switch this on from a device that had none. It sits directly under
+          the profile because it is an account setting: below the order history
+          and the address book it was the longest scroll on the page, which is
+          no place for the switch someone came here to find. */}
+      <NotificationSettings />
 
       <section className="account-section">
         <h2 className="section-title">{t('recentOrders')}</h2>

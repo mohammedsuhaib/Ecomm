@@ -4,6 +4,7 @@ export type OrderStatus =
   | 'PLACED'
   | 'CONFIRMED'
   | 'PACKING'
+  | 'READY_FOR_DELIVERY'
   | 'OUT_FOR_DELIVERY'
   | 'DELIVERY_FAILED'
   | 'DELIVERED'
@@ -15,6 +16,13 @@ export interface OrderItem {
   unitPrice: number;
   qty: number;
   lineTotal: number;
+}
+
+/** One step of an order's status history; `at` is an ISO instant. */
+export interface OrderTimelineEntry {
+  toStatus: OrderStatus;
+  at: string;
+  note: string | null;
 }
 
 export interface Order {
@@ -32,6 +40,27 @@ export interface Order {
   subtotal: number;
   total: number;
   placedAt: string;
+  /** Status history, oldest first. The DELIVERED entry is when the rider handed it over. */
+  timeline: OrderTimelineEntry[];
+  /**
+   * The rider's own live position, as the CUSTOMER sees it on their tracking
+   * page. Never set on the delivery surface (the rider knows where they are);
+   * always null here. Reported via PUT /delivery/location — see lib/api.ts.
+   */
+  riderLocation: { lat: number; lng: number; recordedAt: string } | null;
+}
+
+/**
+ * GET /delivery/summary — the signed-in rider's own day (store day, IST).
+ * `codCollected` is the cash taken at the door on Pay-on-Delivery orders; a UPI
+ * order is in `deliveredCount` but never in the money.
+ */
+export interface DaySummary {
+  /** ISO date, e.g. "2026-09-15". */
+  date: string;
+  deliveredCount: number;
+  codOrders: number;
+  codCollected: number;
 }
 
 export interface Page<T> {

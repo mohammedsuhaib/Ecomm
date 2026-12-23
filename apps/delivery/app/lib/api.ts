@@ -1,5 +1,5 @@
 import { clearAuth, getAccessToken, getRefreshToken, updateTokens } from './auth';
-import type { AuthResponse, Order, Page, TokenPair } from './types';
+import type { AuthResponse, DaySummary, Order, Page, TokenPair } from './types';
 
 const PUBLIC_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8080/api/v1';
@@ -22,7 +22,7 @@ export class ApiError extends Error {
 
 export class AuthRequiredError extends Error {
   constructor() {
-    super('Session expired — please log in again.');
+    super('Your session expired. Log in again.');
     this.name = 'AuthRequiredError';
   }
 }
@@ -133,6 +133,21 @@ async function apiPut<T>(path: string, body?: unknown): Promise<T> {
   return (text ? JSON.parse(text) : null) as T;
 }
 
+async function apiDelete(path: string): Promise<void> {
+  const u = url(path);
+  const run = () =>
+    fetch(u, { method: 'DELETE', headers: authHeader({ Accept: 'application/json' }), cache: 'no-store' });
+
+  let res = await run();
+  if (res.status === 401) {
+    const ok = await tryRefresh();
+    if (!ok) throw new AuthRequiredError();
+    res = await run();
+    if (res.status === 401) { clearAuth(); throw new AuthRequiredError(); }
+  }
+  if (!res.ok) throw await toError(res, u);
+}
+
 async function authPost<T>(path: string, body: unknown): Promise<T> {
   const u = url(path);
   const res = await fetch(u, {
@@ -160,13 +175,38 @@ export const apiLogout = async (refreshToken: string): Promise<void> => {
 
 // ---- delivery endpoints -----------------------------------------------------
 
-/** GET /delivery/orders — defaults to OUT_FOR_DELIVERY queue. */
+/**
+ * GET /delivery/orders — my assigned orders in one status; defaults to
+ * OUT_FOR_DELIVERY (what I am carrying). The other live one is
+ * READY_FOR_DELIVERY: packed bags waiting at the store for me to collect. The
+ * queue asks for both and shows them as two sections.
+ */
 export function getDeliveryOrders(
   status = 'OUT_FOR_DELIVERY',
   page = 0,
   size = 50,
 ): Promise<Page<Order>> {
   return apiFetch<Page<Order>>('/delivery/orders', { status, page, size });
+}
+
+/**
+ * POST /delivery/orders/{id}/pick-up — I have the bag: READY_FOR_DELIVERY →
+ * OUT_FOR_DELIVERY. This is the moment the customer's tracking map, ETA and
+ * delivery code go live, so it is tapped at the counter, not on the way out.
+ * Safe to retry — the server treats a second pick-up of my own order as a
+ * no-op rather than an error.
+ */
+export function pickUpOrder(orderId: string): Promise<Order> {
+  return apiPost<Order>(`/delivery/orders/${encodeURIComponent(orderId)}/pick-up`);
+}
+
+/**
+ * GET /delivery/summary — today's tally for the signed-in rider: deliveries
+ * completed and Pay-on-Delivery cash collected. Always the caller's own
+ * figures; "today" is the store's day (IST), decided by the server.
+ */
+export function getDeliverySummary(): Promise<DaySummary> {
+  return apiFetch<DaySummary>('/delivery/summary');
 }
 
 /** POST /delivery/orders/{id}/deliver — submit OTP to mark the order delivered. */
@@ -182,6 +222,29 @@ export function confirmDelivery(orderId: string, otp: string): Promise<Order> {
  */
 export function reportDeliveryFailure(orderId: string, reason: string): Promise<Order> {
   return apiPost<Order>(`/delivery/orders/${encodeURIComponent(orderId)}/fail`, { reason });
+}
+
+/**
+ * PUT /delivery/location — where I am right now, for the customers whose
+ * orders I'm carrying. Fire-and-forget every few seconds while there are
+ * deliveries in the queue (see components/LocationSharing.tsx). Riders only:
+ * an ADMIN in the dispatcher view gets 403, since they are never on the road.
+ */
+export function shareLocation(
+  lat: number,
+  lng: number,
+  accuracyMeters: number | null,
+): Promise<void> {
+  return apiPut<void>('/delivery/location', { lat, lng, accuracyMeters });
+}
+
+/**
+ * DELETE /delivery/location — stop sharing and have the server forget the
+ * last fix, so nothing lingers once the queue is empty or I've signed out.
+ * Idempotent.
+ */
+export function stopSharingLocation(): Promise<void> {
+  return apiDelete('/delivery/location');
 }
 
 // ---- push notifications -----------------------------------------------------

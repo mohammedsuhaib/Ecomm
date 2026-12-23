@@ -21,9 +21,12 @@ public interface AuthService {
     AuthResponse phoneVerify(PhoneVerifyRequest request);
 
     /**
-     * Staff/admin login by email + password (BCrypt-verified).
+     * Staff/admin/rider login by email + password (BCrypt-verified).
      *
-     * @throws InvalidCredentialsException if the credentials don't match
+     * @throws InvalidCredentialsException if the credentials don't match (401)
+     * @throws AccountDeactivatedException if they DO match but an admin has
+     *     switched the account off (403) — only ever after the password has
+     *     been verified, so account state cannot be probed without it
      */
     AuthResponse staffLogin(StaffLoginRequest request);
 
@@ -103,7 +106,10 @@ public interface AuthService {
 
     /**
      * Admin: activate or deactivate a delivery agent. Deactivated agents can't log
-     * in and drop out of the order-assignment dropdown.
+     * in (they are told so: {@link AccountDeactivatedException}), drop out of the
+     * order-assignment dropdown, and — on deactivation — have every refresh
+     * token revoked so a phone that is already signed in is back at the login
+     * screen as soon as its current access token expires.
      *
      * @throws com.townbasket.shared.ResourceNotFoundException if {@code agentId}
      *     doesn't refer to a delivery agent (mapped to 404)
@@ -126,6 +132,24 @@ public interface AuthService {
      */
     boolean isAvailableDeliveryAgent(Long userId);
 
+    /**
+     * Whether {@code userId} is signed in on at least one device — they hold a
+     * refresh token that is neither revoked nor expired.
+     *
+     * <p>Used by the notifications module to decide whether a person should be
+     * reached off-page at all. A browser push subscription outlives the session
+     * that registered it (the browser keeps it until the app is uninstalled or
+     * site data is cleared), so without this test a phone goes on announcing
+     * one person's orders after they have signed out — to whoever is now
+     * holding it. Asking here means logout, expiry and an admin revoking a
+     * session all silence those notifications with no cooperation from the
+     * device, which is the point: a signed-out phone may never run our code
+     * again.
+     *
+     * <p>False for an unknown user id.
+     */
+    boolean hasActiveSession(Long userId);
+
     /** The calling rider's own availability. DELIVERY_AGENT only. */
     DutyStatusDto dutyStatus(Long agentId);
 
@@ -134,6 +158,27 @@ public interface AuthService {
 
     /** Admin: every password-login account (STORE_STAFF and ADMIN), active or not. */
     List<StaffMemberDto> listStaff();
+
+    /**
+     * Admin: create a STORE_STAFF or ADMIN account (email + password login).
+     *
+     * <p>ADMIN-only, enforced by the {@code /admin/staff} rule in
+     * {@code SecurityConfig} — creating an account that can itself create
+     * accounts is not a store-staff power. Riders are onboarded through
+     * {@link #createDeliveryAgent(CreateDeliveryAgentRequest)} instead, which
+     * carries their on-duty lifecycle; customers have no password to set.
+     *
+     * <p>Until this existed, the only way to add a manager was an INSERT against
+     * the production database — and the seeded dev admin was the sole ADMIN the
+     * app shipped with.
+     *
+     * @throws IllegalArgumentException if name/email/password are missing, the
+     *     password is shorter than 8 characters, or {@code role} is not
+     *     STORE_STAFF or ADMIN (mapped to 400)
+     * @throws com.townbasket.shared.BusinessRuleException if the email is
+     *     already in use (mapped to 422)
+     */
+    StaffMemberDto createStaff(CreateStaffRequest request);
 
     /**
      * Set a new password on another account and sign out all its sessions.

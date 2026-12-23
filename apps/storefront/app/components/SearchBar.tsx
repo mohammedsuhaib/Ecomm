@@ -20,6 +20,12 @@ const MAX_SUGGESTIONS = 6;
  * (client navigation), where a server component fetches /products/search; the
  * dropdown reads the same endpoint. Kept controlled so the header input
  * reflects the active query when on the search page.
+ *
+ * <p><strong>Clearing it goes back to the shop.</strong> Emptying the box used
+ * to do nothing at all — submit returned early on a blank term — so someone
+ * who cleared their search sat on the old results with an empty input, which
+ * reads as a page that failed to refresh. An empty submit now leaves the
+ * search behind, and so does the native clear (✕).
  */
 export default function SearchBar() {
   const router = useRouter();
@@ -32,6 +38,11 @@ export default function SearchBar() {
   const locale = useLocale();
   const t = useTranslations('searchBar');
   const tc = useTranslations('common');
+
+  // Whether a search is what the page is currently showing. Clearing the box
+  // only navigates when there is a search TO leave — on the shop or a category
+  // page an empty box is just an empty box.
+  const activeQuery = params.get('q');
 
   // Seed from URL when landing on /search?q=…
   useEffect(() => {
@@ -67,6 +78,20 @@ export default function SearchBar() {
     };
   }, [term, open]);
 
+  // The native ✕ inside <input type="search"> fires a `search` event, and
+  // nothing else does on a clear — which is why this is not done in onChange:
+  // there, backspacing over an old term to type a new one would fire on every
+  // keystroke and yank the customer back to the shop mid-word.
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    const onNativeSearch = () => {
+      if (input.value.trim() === '' && activeQuery) router.push('/');
+    };
+    input.addEventListener('search', onNativeSearch);
+    return () => input.removeEventListener('search', onNativeSearch);
+  }, [activeQuery, router]);
+
   const show = open && term.length >= MIN_CHARS && items.length > 0;
   // Option order: the products, then "see all results".
   const hrefs = [...items.map((p) => `/product/${p.slug}`), searchHref];
@@ -84,6 +109,8 @@ export default function SearchBar() {
   function onSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (term) go(searchHref);
+    // Cleared deliberately: show the shop again rather than stale results.
+    else if (activeQuery) router.push('/');
   }
 
   function onKeyDown(e: React.KeyboardEvent) {

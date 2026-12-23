@@ -7,6 +7,7 @@ export type OrderStatus =
   | 'PLACED'
   | 'CONFIRMED'
   | 'PACKING'
+  | 'READY_FOR_DELIVERY'
   | 'OUT_FOR_DELIVERY'
   | 'DELIVERY_FAILED'
   | 'DELIVERED'
@@ -60,6 +61,9 @@ export interface Order {
   timeline: OrderTimelineEntry[];
   // identity.users id of the assigned delivery agent; null = unassigned (pool).
   assignedAgentId: number | null;
+  // The rider's live position is a CUSTOMER field: it is set only on the
+  // customer's own tracking read, never on the admin surface. Always null here.
+  riderLocation: { lat: number; lng: number; recordedAt: string } | null;
 }
 
 /** A delivery agent that an order can be dispatched to. */
@@ -187,6 +191,8 @@ export interface Category {
   slug: string;
   imageUrl: string | null;
   sortOrder: number;
+  /** Kannada name shown to customers browsing in Kannada; null until filled. */
+  nameKn: string | null;
 }
 
 // ---- Analytics (admin) -------------------------------------------------------
@@ -197,8 +203,16 @@ export interface AnalyticsSummary {
   todayOrders: number;
   todayDelivered: number;
   pendingOrders: number;
-  weekRevenue: number;
-  weekOrders: number;
+  // NOTE: no range fields here on purpose — everything spanning the dashboard's
+  // 7/30/90-day filter is summed from the daily series, which the filter drives.
+}
+
+/** Customer accounts: how many exist, how many are new, how many have ordered. */
+export interface CustomerStats {
+  total: number;
+  newInPeriod: number;
+  withOrders: number;
+  repeatCustomers: number;
 }
 
 /** Revenue, order count, and gross profit for a single calendar day. */
@@ -264,6 +278,8 @@ export interface StoreSettings {
   opensNextDay: boolean;
   /** Public contact number shown to customers; null until it is set here. */
   supportPhone: string | null;
+  /** GST registration number; null until the store is registered. */
+  gstin: string | null;
   manuallyClosed: boolean; // a "closed for today" is in force
   closedReason: string | null;
   closedUntil: string | null; // ISO instant when the closure lapses
@@ -281,6 +297,12 @@ export interface StoreUpdateRequest {
   minOrderValue: number;
   /** Blank clears it, and the storefront then stops offering a way to call. */
   supportPhone: string;
+  /**
+   * GST registration number. Blank clears it; spaces and hyphens are accepted
+   * and normalised away by the API. Changing it never alters an invoice already
+   * issued — each keeps the GSTIN it was issued under.
+   */
+  gstin: string;
 }
 
 /** GET /admin/staff — password-login accounts (ADMIN + STORE_STAFF). ADMIN only. */

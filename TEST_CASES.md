@@ -16,7 +16,7 @@ notifications, analytics, plus i18n, PWA and security.
 | Environment | Storefront | Admin | Delivery | Notes |
 |---|---|---|---|---|
 | Local | http://localhost:3000 | :3001 | :3002 | `docker compose -f infra/docker-compose.yml up --build` |
-| QA | https://qa.town-basket.com | qa-admin. | qa-delivery. | Behind HTTP basic auth — see `infra/qa/README.md` |
+| QA | https://qa.town-basket.com | qa-admin. | qa-delivery. | No HTTP gate; reachable only from the tailnet — see `infra/qa/README.md` |
 
 QA and local both run the **dev conveniences**: fake phone OTP, fake UPI
 gateway, seeded accounts. That is deliberate — it is what makes end-to-end
@@ -211,10 +211,14 @@ testing possible without real money or SMS.
 | ID | Type | Scenario | Steps | Expected result | Pri |
 |---|---|---|---|---|---|
 | TC-ORD-001 | Positive | Track by link | Open the tracking link from the confirmation page | Status, items, totals, address and timeline shown | P1 |
-| TC-ORD-002 | Positive | Live status updates | Keep the tracking page open; move the order to PACKING in Admin | Status updates within seconds without a manual refresh; "live" indicator lit | P1 |
-| TC-ORD-003 | Edge | Live falls back to polling | Block SSE (throttle/offline briefly) then restore | Page keeps updating via polling; indicator shows "updating" | P2 |
-| TC-ORD-004 | Positive | Delivery code appears at the right time | Watch the page as the order goes to OUT_FOR_DELIVERY | OTP is hidden at PLACED/CONFIRMED/PACKING and appears ONLY at OUT_FOR_DELIVERY | P1 |
-| TC-ORD-005 | Positive | Order history | Account → Orders | Past orders newest-first with their statuses | P2 |
+| TC-ORD-002 | Positive | Live status updates | Keep the tracking page open; move the order to PACKING in Admin | Status updates within seconds without a manual refresh (no connection badge is shown — judge it by the status and the "updated HH:MM" time) | P1 |
+| TC-ORD-003 | Edge | Live falls back to polling | Block SSE (throttle/offline briefly) then restore | Page keeps updating via polling — the status and the "updated HH:MM" time keep moving; no connection badge is shown either way | P2 |
+| TC-ORD-004 | Positive | Delivery code appears at the right time | Watch the page while staff mark the order READY_FOR_DELIVERY, then while the rider taps **Picked up** | OTP is hidden at PLACED/CONFIRMED/PACKING/READY_FOR_DELIVERY and appears ONLY at OUT_FOR_DELIVERY — being packed is not being handed over | P1 |
+| TC-ORD-005 | Positive | Order history | Account → Orders | The FIVE most recent orders, newest first, each with its live status stamp, View and Reorder; the address book below stays one short scroll away | P2 |
+| TC-ORD-021 | Positive | Show more orders | As a customer with more than 5 orders, open Account | Exactly 5 rows plus a full-width "Show more (N older)" button naming the exact remainder; each tap appends the next 5 (no duplicates, no page jump) and the count falls; when everything is shown the button is replaced by "That's all N orders." (en + kn) | P2 |
+| TC-ORD-022 | Edge | Five or fewer orders | As a customer with 1–5 orders, open Account | All of them, no Show more button and no "That's all" line — nothing to expand, nothing to say | P3 |
+| TC-ORD-023 | Edge | Show more fails | Go offline after the first 5 load, tap Show more | The five rows stay; an error notice says older orders could not load; tapping again once online works | P3 |
+| TC-ORD-024 | Edge | New order between taps | With 7 orders showing 5, place a new order in another tab, then tap Show more | The 2 older orders appear once each — no row duplicated by the shifted paging | P3 |
 | TC-ORD-006 | Positive | Reorder / buy again | Account → an old order → Reorder | New cart populated with the still-available lines | P2 |
 | TC-ORD-007 | Edge | Reorder skips dead items | Make one line's product unavailable, then reorder | Available lines added, unavailable ones silently skipped | P2 |
 | TC-ORD-008 | Positive | Self-cancel inside the window | Place an order and cancel within 1 minute | Order CANCELLED; countdown was visible on the button; reserved stock released (check Inventory) | P1 |
@@ -225,6 +229,13 @@ testing possible without real money or SMS.
 | TC-ORD-013 | Security | Tracking token is the only key | Open a tracking link, then alter the token in the URL | No other customer's order is reachable; 404 | P1 |
 | TC-ORD-014 | Security | Order ids are not enumerable | Try `/order/1`, `/order/2` | Sequential ids do not expose orders — only the UUID token works | P1 |
 | TC-ORD-015 | Positive | Customer sees the failed attempt | Track an order after the rider reports Can't deliver | Headline "We couldn't deliver your order", amber notice with the rider's reason and "the store will call you"; timeline stays lit to Out for delivery; the push/in-app update says the same (en + kn) | P1 |
+| TC-ORD-016 | Positive | Live rider location **[auto]** | Rider app is sharing (TC-DLV-022); move the order to OUT_FOR_DELIVERY; open the tracking page | "Your rider is on the way" card under the delivery code: minutes first, distance second ("About 5 minutes away · 1.2 km"; "Almost at your door" under 100 m) and "Updated N s ago" counting up between polls — the minutes are an estimate (crow-flies × 1.3 road factor at 18 km/h, rounded up, never below 1), so a rider 850 m away reads as 4 minutes; with a Maps key, a map with 🛵 and 🏠 pins that re-frames as the rider moves (en + kn) | P1 |
+| TC-ORD-017 | Negative | Rider hidden outside Out for delivery **[auto]** | Same order while PACKING and again while READY_FOR_DELIVERY (assigned, not yet collected), then after DELIVERED | No rider card before the pick-up or after handover, even though the rider app is still sharing — a bag on the counter must not show a rider who is not coming yet | P1 |
+| TC-ORD-018 | Edge | Stale fix is hidden **[auto]** | Rider locks their phone or closes the app mid-delivery | Within ~3 minutes the card disappears rather than showing a frozen dot; it returns on the next report | P2 |
+| TC-ORD-019 | Security | Position never leaves the tracking read **[auto]** | Inspect the admin queue, the rider's queue and the customer's order HISTORY responses while sharing | `riderLocation` is null on every one of them; only `GET /orders/track/{token}` carries it | P1 |
+| TC-ORD-025 | Positive | Packed-and-ready step | Keep the tracking page open while staff mark the order **Ready for delivery** | Timeline gains a "Packed and ready" step between "Being packed" and "Out for delivery", lit with its own timestamp; headline and 🛍️ emoji change; no delivery code yet; Kannada equivalent ("ಪ್ಯಾಕ್ ಆಗಿ ಸಿದ್ಧವಾಗಿದೆ") | P1 |
+| TC-ORD-026 | Positive | On-the-way arrives from the rider | With the page open, have the rider tap **Picked up** in their app | Within seconds: headline "Out for delivery", the delivery code appears, and the rider card starts (TC-ORD-016) — all three driven by the rider's tap, not by a staff click | P1 |
+| TC-ORD-020 | Negative | Cancelled order is not offered in the cart | Place an order, cancel it (self-cancel, or have staff cancel it while the tracking page is closed), then open the cart | Plain "Your cart is empty" — NOT "Your order is placed — track this order"; a brief "Loading…" is acceptable while the status is checked, "empty" must not flash first | P1 |
 
 ---
 
@@ -234,8 +245,8 @@ testing possible without real money or SMS.
 |---|---|---|---|---|---|
 | TC-ADM-001 | Positive | New order appears live | Keep Admin → Orders open; place an order from the storefront | Order appears within seconds without a refresh | P1 |
 | TC-ADM-002 | Positive | Status filter tabs | Click through the status tabs | Only orders in that status listed; counts make sense | P1 |
-| TC-ADM-003 | Positive | Full happy path | New order arrives PLACED → staff press Confirm order → PACKING → OUT_FOR_DELIVERY → DELIVERED (with OTP) | Each transition accepted; timeline records each step; the customer's page shows "Order confirmed!" only after the staff step | P1 |
-| TC-ADM-004 | Negative | Illegal transition | Try PLACED → PACKING, PLACED → DELIVERED, or CONFIRMED → OUT_FOR_DELIVERY | Rejected as an illegal transition — a PLACED order must be confirmed first | P1 |
+| TC-ADM-003 | Positive | Full happy path | New order arrives PLACED → staff press Confirm order → Mark Packing → Mark Ready for delivery → the assigned rider taps **Picked up** → DELIVERED (with OTP) | Each transition accepted; timeline records all six steps; the customer's page shows "Order confirmed!" only after the staff step | P1 |
+| TC-ADM-004 | Negative | Illegal transition | Try PLACED → PACKING, PLACED → DELIVERED, CONFIRMED → OUT_FOR_DELIVERY, or PACKING → OUT_FOR_DELIVERY (via API) | Each rejected as an illegal transition — a PLACED order must be confirmed first, and a packed order must be marked ready before it can go out | P1 |
 | TC-ADM-005 | Negative | Deliver without the OTP | Try to mark DELIVERED with a blank or wrong OTP | Refused — "Delivery OTP does not match" | P1 |
 | TC-ADM-006 | Negative | Terminal states are final | Try to transition a DELIVERED or CANCELLED order | No transitions offered/accepted | P1 |
 | TC-ADM-007 | Positive | Staff cancellation | Cancel a CONFIRMED order from Admin | CANCELLED; reserved stock released; customer's page reflects it live | P1 |
@@ -249,6 +260,10 @@ testing possible without real money or SMS.
 | TC-ADM-015 | Positive | Re-dispatch | On a Delivery-failed card tap **Re-dispatch** | Order returns to OUT_FOR_DELIVERY with the SAME rider and the same customer OTP; it reappears in that rider's queue | P1 |
 | TC-ADM-016 | Positive | Cancel after failed attempt | On a Delivery-failed card tap Cancel with a reason | CANCELLED; reserved stock is released ONLY now (check Inventory before/after) | P1 |
 | TC-ADM-017 | Negative | Failed order cannot skip to Delivered | Try to mark a Delivery-failed order DELIVERED | Refused — it must go back out for delivery first | P1 |
+| TC-ADM-023 | Positive | Mark ready for delivery | On a Packing card tap **Mark Ready for delivery** | Card turns teal with a "Ready for delivery" badge, the "Ready for the rider to collect" note appears, and a "Ready for delivery" status tab lists it; the card stays in the queue (the shop still holds the goods) | P1 |
+| TC-ADM-024 | Positive | Ready-but-unassigned says what to do | Mark an order with no rider ready | The note reads "Assign a rider above — they pick it up from their own app"; assigning one changes it to the "they mark it picked up" wording | P2 |
+| TC-ADM-025 | Positive | Staff can record the hand-over | On a Ready-for-delivery card tap **Handed to rider** (the rider's phone is flat) | Order moves to OUT_FOR_DELIVERY exactly as the rider's own tap would: customer's code and live map go live; timeline shows the step | P2 |
+| TC-ADM-026 | Negative | Delivery still needs the rider and the code | On a Ready-for-delivery card, try to reach DELIVERED without the pick-up | Not offered, and refused via the API — a bag on the counter cannot have been handed over | P2 |
 | TC-ADM-018 | Positive | Order search | Admin → Orders → type an order number, then part of a phone, then part of a customer name | Each finds the order(s) server-side; works across pages, not just the visible list; the count line says how many matched | P1 |
 | TC-ADM-019 | Positive | Search within a status tab | Type a term, then switch status tabs | Results are the intersection of term and status; clearing the box restores the plain tab list | P2 |
 | TC-ADM-020 | Edge | Search wildcards are literal | Search `%` or `_` | Only orders whose name/phone contain that character match — never everything | P2 |
@@ -357,6 +372,10 @@ testing possible without real money or SMS.
 | TC-RID-008 | Edge | Rider with no deliveries | Expand a brand-new rider's stats | Empty state, not an error; Order value column shows "—" | P3 |
 | TC-RID-009 | Positive | Order value column | Deliver 2 orders of known totals with one rider, check the Order value column | Shows the ₹ sum of the delivered orders' totals (tax-inclusive), matching the two order totals exactly; per-date breakdown amounts add up to it | P2 |
 | TC-RID-010 | Edge | Order value counts each order once | Deliver one order, then re-check stats after any repeated/duplicate confirm attempts | The order's value appears exactly once — deliveries and ₹ never double | P2 |
+| TC-RID-011 | Negative | Deactivated rider cannot log in | Deactivate a rider, then sign in to the delivery app with their CORRECT password | Refused with "Your account has been deactivated. Please contact the store manager." — not "Incorrect email or password" | P1 |
+| TC-RID-012 | Security | Deactivation reveals nothing to a guesser | With the rider deactivated, sign in with a WRONG password | Plain "Incorrect email or password" (401) — the deactivated message appears only for the right password | P1 |
+| TC-RID-013 | Positive | Deactivation ends the live session | Have the rider signed in on a phone, deactivate them in Admin, wait for the access token to expire (≤ 15 min) or trigger a refresh | The app returns to the login screen; signing in again shows the deactivated message | P1 |
+| TC-RID-014 | Positive | Reactivation restores login | Reactivate the rider | They can sign in again and the queue loads | P2 |
 
 ---
 
@@ -381,6 +400,25 @@ testing possible without real money or SMS.
 | TC-DLV-013 | Positive | Rider goes off duty | Tap **On duty** in the delivery-app header → it flips to Off duty; an amber banner explains | Orders already in the queue stay and can still be delivered/reported; admin cannot assign new ones (TC-ADM-022) | P1 |
 | TC-DLV-014 | Positive | Rider goes back on duty | Tap **Off duty** → On duty | Admin can assign again immediately; the toggle survives a reload (read from the server, not the device) | P1 |
 | TC-DLV-015 | Negative | Only riders have a duty switch | Call `PUT /api/v1/me/duty` with a customer or admin token | 403; nothing changes | P2 |
+| TC-DLV-016 | Positive | Completed tab lists my deliveries | Deliver two orders, tap **Completed** | Both orders listed newest first, each showing "Delivered HH:MM", customer, address, items and total; the Deliveries tab still shows only pending work | P1 |
+| TC-DLV-017 | Positive | Today's cash tally | Deliver one COD order of ₹X and one UPI order, open Completed | "Today" shows 2 delivered and ₹X cash collected · 1 order — the UPI order is counted as a delivery but not as cash | P1 |
+| TC-DLV-018 | Negative | Only my completed orders | Have ANOTHER rider deliver an order the same day | It appears in neither this rider's Completed list nor their tally | P1 |
+| TC-DLV-019 | Edge | Store day, not phone day | Deliver an order after 18:30 IST (already tomorrow in UTC) | It counts in TODAY's tally; at midnight IST the tally resets to zero while the list keeps every order | P2 |
+| TC-DLV-020 | Edge | Nothing delivered yet | Open Completed as a brand-new rider | "0 delivered", "₹0 cash collected" and an empty state — no error | P3 |
+| TC-DLV-021 | Positive | Older deliveries | With more than 50 completed orders, open Completed | First 50 shown with a "Show more (N older)" button that appends the rest without duplicates | P3 |
+| TC-DLV-022 | Positive | Sharing starts when carrying | Sign in as a rider who has an OUT_FOR_DELIVERY order | Browser asks for location once; a green "Sharing your location with customers · Stop" pill appears; the customer's tracking page shows the rider within ~10 s (TC-ORD-016) | P1 |
+| TC-DLV-023 | Positive | Stop is remembered | Tap **Stop**, then reload the app | Pill reads "Location off — customers can't see you on the way · Turn on"; no reports are sent; the customer's card disappears within ~3 min; **Turn on** resumes and survives a reload too | P1 |
+| TC-DLV-024 | Edge | Nothing carried stops sharing | Deliver (or report) the last order you are carrying | Pill disappears; `DELETE /delivery/location` is sent so nothing lingers; sharing resumes on its own at the next pick-up. A bag still in "Ready to collect" does NOT restart it — nobody is watching a map for an order that has not left | P2 |
+| TC-DLV-025 | Negative | Admin cannot report a position **[auto]** | Call `PUT /delivery/location` with an ADMIN token (dispatcher view) | 403 — an admin is never assigned an order, so their laptop must not appear on a customer's map | P2 |
+| TC-DLV-026 | Negative | Location permission refused | Block location for the site, reload with an order in the queue | Amber banner explaining how to allow it in browser settings; nothing is sent; the rest of the app works normally | P2 |
+| TC-DLV-027 | Edge | Sign-out forgets the fix | Tap Logout while sharing | `DELETE /delivery/location` is sent BEFORE the token is dropped; the customer's card disappears | P2 |
+| TC-DLV-028 | Edge | Phone in pocket (platform limit) | On iOS Safari, lock the screen mid-delivery for 5 minutes | Reports pause while locked (a web-app constraint); the customer's card hides after ~3 min and returns once the phone is unlocked — no stale position is ever shown | P3 |
+| TC-DLV-029 | Positive | Ready to collect appears first | Have staff mark an assigned order **Ready for delivery**, open the app | A "📦 Ready to collect" section above "🛵 Out for delivery", each with its own count; the header count and "N pending" cover both; the hint explains that tapping Picked up starts the customer's map | P1 |
+| TC-DLV-030 | Positive | Picked up moves the card | On a Ready-to-collect card tap **Picked up** | Card moves to Out for delivery immediately (no waiting for the 30 s poll) with Confirm Delivery / Can't deliver now offered; the customer's page goes "Out for delivery" within seconds | P1 |
+| TC-DLV-031 | Negative | A bag on the counter cannot be delivered or failed | Look at a Ready-to-collect card; then call the deliver and fail endpoints for it | The card offers **Picked up** only — no OTP box, no "Can't deliver"; both API calls are refused (422) | P1 |
+| TC-DLV-032 | Edge | Double-tap Picked up | Tap **Picked up**, kill the connection before the reply, tap again once back | No error: the rider keeps the order and it stays OUT_FOR_DELIVERY with exactly ONE hand-over on the timeline | P2 |
+| TC-DLV-033 | Negative | Not my bag | Call `POST /delivery/orders/{id}/pick-up` for an order assigned to another rider | 403; the order stays READY_FOR_DELIVERY and in the other rider's list | P1 |
+| TC-DLV-034 | Edge | Staff sent it out first | Open a Ready-to-collect card, have staff tap **Handed to rider**, then tap **Picked up** | No error — it is already yours and already out; the card settles in Out for delivery (the app says "this order has moved on" at worst, and the next poll agrees) | P3 |
 
 ---
 
@@ -399,8 +437,11 @@ added on top. The customer-facing total must never change because of a GST edit.
 | TC-TAX-006 | Edge | Odd-paisa rounding | Order a line with an awkward price (e.g. ₹33.33) | CGST and SGST differ by at most 1 paisa and still re-add exactly | P2 |
 | TC-TAX-007 | Positive | Historical invoices are frozen | Place an order, then change the product's GST rate, then reopen the OLD invoice | Old invoice still shows the ORIGINAL rate — snapshots must not move | P1 |
 | TC-TAX-008 | Positive | Invoice is a GST invoice | Open any invoice | HSN and GST% columns per line; taxable value, CGST, SGST and "Total (incl. GST)" in the summary; "prices inclusive of GST" note | P1 |
-| TC-TAX-009 | Positive | GSTIN shown when configured | Set `townbasket.invoice.gstin`, restart, reopen an invoice | GSTIN printed under the store details | P2 |
-| TC-TAX-010 | Edge | GSTIN absent | Leave it unset | Invoice renders with no empty GSTIN line | P2 |
+| TC-TAX-009 | Positive | GSTIN shown when set | Admin → Store → enter a GSTIN, save, then issue an invoice | GSTIN printed under the store details, no restart needed | P2 |
+| TC-TAX-010 | Edge | GSTIN absent | Leave it blank | Invoice renders with no empty GSTIN line | P2 |
+| TC-TAX-011 | Edge | GSTIN typed as printed | Enter `29 aapfu 0939 f1zv` (spaced, lower case) | Saved and shown as `29AAPFU0939F1ZV` | P2 |
+| TC-TAX-012 | Negative | Malformed GSTIN | Enter 14 characters, or a state code like `00` | Refused with a message naming the problem; nothing saved | P2 |
+| TC-TAX-013 | Edge | Issued invoices don't change **[auto]** | Issue an invoice, change the GSTIN in admin, re-download that invoice | Still shows the GSTIN it was issued under; a NEW invoice shows the new one | P1 |
 | TC-TAX-011 | Positive | Storefront GST line | Open an order with tax | "Includes GST of ₹X" shown under the total, matching the invoice | P2 |
 | TC-TAX-012 | Edge | Legacy zero-tax orders | Open an order placed before GST was added | Shows as zero tax; no crash, no blank invoice | P2 |
 
@@ -439,15 +480,15 @@ the opt-in must simply not appear — that itself is TC-NOTIF-001.
 | TC-NOTIF-006 | Positive | Opt-out | Tap "Notifications on" to turn it off, then transition the order | No further notifications | P2 |
 | TC-NOTIF-007 | Negative | Blocked permission | Deny notification permission, reload | Explanatory hint shown instead of a dead button | P2 |
 | TC-NOTIF-008 | Edge | Not offered when signed out | Sign out and open a tracking link | No opt-in (a subscription needs an account) | P2 |
-| TC-NOTIF-009 | Positive | Rider gets a job alert | Rider subscribes; assign them an order **already OUT_FOR_DELIVERY** | Rider's phone alerts with the delivery address | P1 |
-| TC-NOTIF-010 | Positive | Rider alerted at dispatch | Assign a PACKING order to the rider, then move it to OUT_FOR_DELIVERY | Silent on assignment; alerts on dispatch ("ready to collect") | P1 |
+| TC-NOTIF-009 | Positive | Rider gets a job alert | Rider subscribes; assign them an order **already READY_FOR_DELIVERY** (or already out) | Rider's phone alerts with the delivery address | P1 |
+| TC-NOTIF-010 | Positive | Rider alerted when the bag is ready | Assign a PACKING order to the rider, then mark it READY_FOR_DELIVERY, then have the rider tap **Picked up** | Silent on assignment; alerts once the bag is ready ("Order ready to collect" + address); NO push for their own pick-up — the app must not buzz them about what they just did | P1 |
 | TC-NOTIF-011 | Positive | Rider told when a job is taken away | Reassign the order to a different rider | Original rider is told it is no longer theirs; new rider alerted | P1 |
 | TC-NOTIF-012 | Positive | Rider told about cancellation | Cancel an order the rider is carrying | Rider notified "delivery cancelled" | P1 |
 | TC-NOTIF-013 | Security | Rider data stays with the rider | Watch a customer's tracking page while a rider alert fires | Customer's live stream NEVER shows rider messages or another customer's address | P1 |
 | TC-NOTIF-014 | Positive | Admin new-order alert | Admin → Orders → enable 🔔 Alerts → place an order from the storefront | Chime plays and a desktop notification appears, even with the tab in the background | P1 |
 | TC-NOTIF-015 | Positive | Alert preference remembered | Enable alerts, reload the admin app | Still enabled | P2 |
 | TC-NOTIF-016 | Negative | Alerts silent by default | Fresh browser, place an order | No sound until the toggle is switched on | P2 |
-| TC-NOTIF-017 | Negative | Transitions do not spam staff | Move several orders through statuses with alerts on | Chime fires only for genuinely NEW orders | P2 |
+| TC-NOTIF-017 | Negative | Transitions do not spam staff | Move several orders through CONFIRMED → PACKING → OUT_FOR_DELIVERY with alerts on | No chime for staff's own mid-flow steps. Only three things alert: a new order, a cancellation and a delivery — and each fires EXACTLY ONCE per order (a cancellation must not double-chime) | P2 |
 | TC-NOTIF-018 | Edge | Dead subscription cleanup | Subscribe, clear site data / uninstall, then trigger a notification | Server prunes the dead subscription; no repeated failures in the API log | P3 |
 
 ---
@@ -499,6 +540,26 @@ the opt-in must simply not appear — that itself is TC-NOTIF-001.
 
 ---
 
+## 18a. Search visibility (storefront)
+
+Everything here is checked on a **production-like** deployment, i.e. one with
+`SITE_URL` set and `SEO_NOINDEX` unset. TC-SEO-009 is the opposite case.
+
+| ID | Type | Scenario | Steps | Expected result | Pri |
+|---|---|---|---|---|---|
+| TC-SEO-001 | Positive | robots.txt | `GET /robots.txt` | Allows the catalogue; disallows /account, /cart, /checkout, /order/ and /search; names the canonical host and links the sitemap — all on the deployment's own hostname | P1 |
+| TC-SEO-002 | Positive | Sitemap lists the live catalogue | `GET /sitemap.xml` | Home, every category and every product, as absolute URLs on the canonical host; a product added in Admin appears within the hour | P1 |
+| TC-SEO-003 | Positive | Product canonical is the slug | Open a product by its numeric id and by its slug | Both pages carry the SAME canonical, pointing at the slug URL | P1 |
+| TC-SEO-004 | Positive | Category canonical ignores sort | Open a category, then the same with `?sort=price_asc`, then `?page=1` | Sorted views canonicalise to the unsorted page; page 1 keeps `?page=1` — it is a different set of products | P2 |
+| TC-SEO-005 | Positive | Product structured data matches the page | View source on a product page | One `Product` block with an Offer per variant: the price shown on the page, INR, and InStock only where the page lets you add to cart | P1 |
+| TC-SEO-006 | Positive | The shop's own entity | View source on the home page | A `GroceryStore` block whose address, phone, coordinates, hours and delivery radius match the Store panel in Admin, plus a `WebSite` block with the search action | P1 |
+| TC-SEO-007 | Positive | Share preview | Paste the home page URL into WhatsApp | A wide card with the Town Basket mark, name and tagline — not a bare link | P2 |
+| TC-SEO-008 | Negative | Private pages stay out | View source on /cart, /checkout, /account and an order tracking URL | Each carries `noindex, nofollow`; /search carries `noindex, follow` | P1 |
+| TC-SEO-009 | Negative | A non-production deployment hides | On QA: `GET /robots.txt`, `GET /sitemap.xml`, and view source on any page | "Disallow: /", an empty sitemap, and a noindex tag on the page — plus the `X-Robots-Tag: noindex` header from the proxy | P1 |
+| TC-SEO-010 | Edge | Structured data validates | Run a product page and the home page through Google's Rich Results Test | No errors; Product and the local-business block are both recognised | P2 |
+
+---
+
 ## 19. Security & authorisation
 
 | ID | Type | Scenario | Steps | Expected result | Pri |
@@ -515,8 +576,8 @@ the opt-in must simply not appear — that itself is TC-NOTIF-001.
 | TC-SEC-010 | Negative | CORS | Call the API from an origin not in the allow-list | Blocked by CORS | P2 |
 | TC-SEC-011 | Security | Seeded credentials rotated | On any public/production deployment, try the seeded admin/staff/rider logins | **All must fail.** If any succeeds, stop the release | P1 |
 | TC-SEC-012 | Security | No secrets in responses | Inspect API responses and page source | No password hashes, JWT secret, VAPID private key or cost prices anywhere | P1 |
-| TC-SEC-013 | Negative | OTP not exposed early | Read the tracking payload before OUT_FOR_DELIVERY | `deliveryOtp` is null; it is never present on admin/rider payloads | P1 |
-| TC-SEC-014 | Negative | QA env not public | Open a `qa.*` host in a fresh browser | HTTP basic auth challenge; page carries `X-Robots-Tag: noindex` | P2 |
+| TC-SEC-013 | Negative | OTP not exposed early | Read the tracking payload before OUT_FOR_DELIVERY, including while READY_FOR_DELIVERY | `deliveryOtp` is null; it is never present on admin/rider payloads | P1 |
+| TC-SEC-014 | Negative | QA env not public | From a device NOT on the tailnet, `curl --max-time 10 https://qa.town-basket.com/` | Times out or is refused. **Any HTTP response — 200 included — means QA is publicly reachable, and its fake OTP verifier lets anyone log in as any customer.** From a tailnet device the same URL serves the storefront and carries `X-Robots-Tag: noindex` | P1 |
 | TC-SEC-015 | Security | Backup objects are private | In the DO Spaces console, open the backups bucket; try an unauthenticated GET on a `db/<timestamp>.sql.gz` URL | Bucket listing is OFF and the object returns 403 — database dumps sit at timestamp-predictable keys, so a public bucket means every customer's data is enumerable by date | P1 |
 
 ---
@@ -547,7 +608,7 @@ the opt-in must simply not appear — that itself is TC-NOTIF-001.
 | TC-ENV-001 | Positive | Local stack | `docker compose -f infra/docker-compose.yml up --build` | All four services healthy; storefront, admin and rider apps reachable with seed data | P1 |
 | TC-ENV-002 | Positive | Migrations apply cleanly | Bring up an EMPTY database | Every module's schema is created and seeded with no Flyway error | P1 |
 | TC-ENV-003 | Positive | Migrations are re-runnable | Restart against an existing database | No checksum/version errors | P1 |
-| TC-ENV-004 | Positive | QA env | Follow `infra/qa/README.md` end to end | All four QA hosts serve over HTTPS behind basic auth | P1 |
+| TC-ENV-004 | Positive | QA env | Follow `infra/qa/README.md` end to end | All four QA hosts serve over HTTPS from a tailnet device, with no credential prompt; the storefront and admin are installable as PWAs there | P1 |
 | TC-ENV-005 | Negative | Browser API URL is baked correctly | Open any deployed app and watch the network tab | Requests go to the environment's real API host — never `localhost` | P1 |
 | TC-ENV-006 | Positive | Smoke test after any deploy | Log in → browse → add to cart → COD order → admin sees it → assign rider → rider confirms with OTP | Full loop passes | P1 |
 

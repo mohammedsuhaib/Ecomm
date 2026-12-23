@@ -27,11 +27,22 @@ export default function LoginGate({ children }: { children: ReactNode }) {
       await login(email.trim(), password);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        setError('Incorrect email or password. Please try again.');
+        setError('Incorrect email or password. Try again.');
+      } else if (err instanceof ApiError && err.status === 403) {
+        // Right password, account switched off by an admin. The backend only
+        // answers 403 once the password has been verified, so this is safe to say.
+        setError('Your account has been deactivated. Contact the store manager.');
+      } else if (err instanceof ApiError && err.status === 429) {
+        // The backend throttles repeated FAILED passwords per account, so
+        // "try again" is exactly the wrong advice here: the next attempt is
+        // refused too until the window passes.
+        setError(
+          'Too many failed sign-in attempts. Wait a few minutes before trying again.',
+        );
       } else if (err instanceof ApiError && err.status === 0) {
-        setError('Could not reach the server. Check your connection.');
+        setError('Couldn’t reach the server. Check your connection.');
       } else {
-        setError('Sign-in failed. Please try again.');
+        setError('Sign-in failed. Try again.');
       }
     } finally {
       setBusy(false);
@@ -43,6 +54,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
 
   if (isAuthenticated) return <>{children}</>;
 
+  // @ts-ignore
   return (
     <div className="login-wrap">
       <form className="login-card" onSubmit={onSubmit}>
@@ -63,7 +75,6 @@ export default function LoginGate({ children }: { children: ReactNode }) {
             autoComplete="username"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            placeholder="admin@townbasket.local"
             required
             autoFocus
           />
@@ -77,7 +88,6 @@ export default function LoginGate({ children }: { children: ReactNode }) {
             autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="Admin@12345"
             required
           />
         </label>
@@ -92,9 +102,6 @@ export default function LoginGate({ children }: { children: ReactNode }) {
           {busy ? 'Signing in…' : 'Sign in'}
         </button>
 
-        <p className="login-hint muted">
-          Dev login: <code>admin@townbasket.local</code> / <code>Admin@12345</code>
-        </p>
       </form>
     </div>
   );

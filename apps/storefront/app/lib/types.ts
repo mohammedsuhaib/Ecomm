@@ -28,6 +28,7 @@ export interface Product {
 export interface Category {
   id: string;
   name: string;
+  nameKn?: string | null; // Kannada name (catalog name_kn); null until filled — see lib/productName.ts
   slug: string;
   imageUrl: string | null;
   sortOrder: number;
@@ -48,6 +49,12 @@ export interface Store {
    * present — there is nowhere to send them otherwise.
    */
   supportPhone?: string | null;
+  /**
+   * The store's GST registration number, null until it is registered. Public
+   * by law (it is displayed at the place of business and on every invoice);
+   * carried here so the storefront can show it if it ever needs to.
+   */
+  gstin?: string | null;
   /** Whether the store is serving right now, decided on the SERVER clock. */
   open: boolean;
   /** True when the next opening is the following day (today's window has closed). */
@@ -83,6 +90,8 @@ export interface CartItem {
   productNameKn?: string | null; // Kannada name; null until backfilled — see lib/productName.ts
   label: string; // variant label, e.g. "500 g"
   unitPrice: number; // decimal rupees
+  mrp?: number | null; // printed shelf price; null when none is recorded
+  imageUrl?: string | null; // the product's picture; null when it has none
   qty: number;
   lineTotal: number; // decimal rupees
   available: boolean; // false => the item has been marked unavailable by the store
@@ -93,6 +102,8 @@ export interface Cart {
   cartId: string;
   items: CartItem[];
   subtotal: number; // decimal rupees
+  /** Saved against the shelf prices; 0 when nothing is discounted. */
+  savings?: number;
   itemCount: number; // total quantity across lines
   checkedOut: boolean; // true once this cart has been turned into an order
 }
@@ -110,6 +121,7 @@ export type OrderStatus =
   | 'PLACED'
   | 'CONFIRMED'
   | 'PACKING'
+  | 'READY_FOR_DELIVERY'
   | 'OUT_FOR_DELIVERY'
   | 'DELIVERY_FAILED'
   | 'DELIVERED'
@@ -128,6 +140,8 @@ export interface OrderItem {
   productNameKn?: string | null;
   label: string;
   unitPrice: number;
+  /** Shelf price at the sale. Null on orders placed before it was recorded. */
+  mrp?: number | null;
   qty: number;
   lineTotal: number;
 }
@@ -136,6 +150,17 @@ export interface OrderTimelineEntry {
   toStatus: OrderStatus;
   at: string; // ISO timestamp
   note?: string | null; // reason recorded with the step (e.g. why a delivery failed)
+}
+
+/**
+ * Where the rider is right now. `recordedAt` is when the server accepted the
+ * fix (store clock), so the page can say how old it is; the server already
+ * hides fixes older than a few minutes, so a value here is recent.
+ */
+export interface RiderLocation {
+  lat: number;
+  lng: number;
+  recordedAt: string; // ISO timestamp
 }
 
 export interface Order {
@@ -157,9 +182,22 @@ export interface Order {
   items: OrderItem[];
   subtotal: number;
   total: number;
+  /**
+   * What the customer saved against the shelf prices. 0 when nothing was
+   * discounted, or on orders placed before MRPs were recorded.
+   */
+  savings?: number;
   /** GST already contained in `total` (prices are tax-inclusive); informational. */
   totalTax: number;
   deliveryOtp: string | null; // present only while OUT_FOR_DELIVERY
+  /**
+   * The assigned rider's live position. Set ONLY on the single-order tracking
+   * read (getOrder), only while OUT_FOR_DELIVERY, and only while the rider's
+   * last fix is fresh — null otherwise, and always null on the order history
+   * list. Same gate as deliveryOtp, for the same reason: it is this customer's
+   * to see only while the rider is driving to them.
+   */
+  riderLocation: RiderLocation | null;
   placedAt: string; // ISO timestamp
   timeline: OrderTimelineEntry[];
   /**

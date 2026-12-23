@@ -138,13 +138,29 @@ External: Paytm Payment Gateway (UPI payments) · Firebase Auth (phone OTP)
 - Owns: `carts`, `cart_items`.
 
 ### 3.5 `orders`
-- The order **state machine**, staff-driven from the admin queue:
+- The order **state machine**, driven from the admin queue as far as the
+  counter and by the rider from there on:
 
   ```
-  PLACED → CONFIRMED → PACKING → OUT_FOR_DELIVERY → DELIVERED
+  PLACED → CONFIRMED → PACKING → READY_FOR_DELIVERY → OUT_FOR_DELIVERY → DELIVERED
   (plus `OUT_FOR_DELIVERY → DELIVERY_FAILED` with a mandatory reason when the rider cannot complete an attempt; from there `→ OUT_FOR_DELIVERY` re-dispatches with the same stock reservation and OTP, or `→ CANCELLED` releases stock once the goods are back on the shelf)
-     └────────┴──────────┴──→ CANCELLED (with reason + stock release)
+     └────────┴──────────┴───────────┴──→ CANCELLED (with reason + stock release)
   ```
+
+- **The hand-over is its own step.** `READY_FOR_DELIVERY` means packed,
+  bagged and waiting on the counter; `OUT_FOR_DELIVERY` means a rider has
+  it. Staff mark the first, and the assigned **rider** marks the second
+  from their own app (`POST /delivery/orders/{id}/pick-up`, idempotent for
+  the assigned rider; an ADMIN may record the hand-over as an override).
+  Packing used to advance straight to `OUT_FOR_DELIVERY`, which meant the
+  queue said an order had left while the bag sat on the counter, and the
+  customer watched a rider who was not moving. The split also gives
+  everything customer-facing an honest start: the delivery OTP, the live
+  rider position and the ETA all key off `OUT_FOR_DELIVERY` (§4.1), so they
+  now appear when the bag actually leaves. A rider's working list is those
+  two statuses — "collect these" above "deliver these" — and their push
+  notification for a new job fires at `READY_FOR_DELIVERY`, the moment it
+  becomes theirs to start.
 
 - Checkout is **idempotent**: the client sends an idempotency key;
   retries (flaky mobile networks) cannot double-order.
@@ -224,8 +240,54 @@ External: Paytm Payment Gateway (UPI payments) · Firebase Auth (phone OTP)
 ### 4.1 Customer storefront — `apps/storefront` (Next.js, TypeScript)
 - **PWA:** Workbox (via Serwist) service worker — precached app shell,
   stale-while-revalidate for catalog, offline fallback page, install
-  prompt. Lighthouse PWA-installable is a CI gate. (Web-push
-  subscription wiring lands with the Web Push add-on.)
+  prompt. Lighthouse PWA-installable is a CI gate (`scripts/pwa-gate.mjs`,
+  which covers all three frontends and is pinned to Lighthouse 11.7.1 — 12
+  removed the PWA category and with it the only installability audit).
+  (Web-push subscription wiring lands with the Web Push add-on.)
+- **Search visibility.** The catalogue is server-rendered, so what matters is
+  that a crawler is told where it is and what it means. `robots.ts` and
+  `sitemap.ts` are dynamic routes: the sitemap is generated from the live
+  catalogue (categories plus every product, in cached pages of 200) rather
+  than a hand-kept file, and both are built from **`SITE_URL`**, a runtime
+  variable — the public hostname is a property of the deployment, not of the
+  image, and the same image serves QA and production. `SEO_NOINDEX=true`
+  turns a deployment into "Disallow: /", an empty sitemap and a noindex tag on
+  every page; QA sets it, on top of the `X-Robots-Tag` its proxy already
+  sends. Canonicals are self-referencing, dropping `sort` (a re-ordered list
+  is the same page) and keeping `page` (it is not). Product pages canonicalise
+  to the **slug**, since the id resolves too and would otherwise be a second
+  indexable URL. The basket, checkout, account and order tracking are
+  noindex/nofollow by layout as well as disallowed, because a disallowed page
+  can still be indexed from inbound links — and an order URL *is* its access
+  token. Structured data (`lib/structuredData.ts`) states only what the API
+  says: a GroceryStore with the store's real address, hours, position and the
+  delivery radius as a GeoCircle, and per-variant Offers whose price and
+  availability come from the same figures that enable Add to cart, so a rich
+  result can never promise what the basket refuses. No ratings — the shop has
+  none. **The domain itself is the biggest lever and is not a code change:**
+  the shop must answer on one hostname, with every other host redirecting to
+  it permanently.
+- **Live rider location:** while an order is OUT_FOR_DELIVERY the tracking
+  page shows where the rider is — an ETA in minutes with the distance to the
+  address, how old the fix is, plus a map with rider and home pins when a
+  Maps key is configured. The ETA is a client-side estimate (straight-line
+  distance × 1.3 urban road factor at 18 km/h, rounded up; `lib/geo.ts`),
+  not a routed answer: a directions API would put a billable server call
+  behind every poll of every open tracking page and still need this fallback
+  wherever there is no key.
+  The rider app reports `PUT /delivery/location` every ~8 s while it is
+  actually carrying something (an order they have picked up, not one still
+  waiting on the counter) and `DELETE`s it when that list empties, on Stop,
+  or on sign-out. The API keeps ONE current position per rider
+  (`orders.agent_locations` — no history, by design) and includes it on the
+  customer's single-order tracking read **only** while OUT_FOR_DELIVERY,
+  only for the assigned rider, and only while the fix is under 3 minutes
+  old — the same gate, in the same place, as the delivery OTP. It rides the
+  page's existing status poll rather than the SSE stream: domain events go
+  through the persisted outbox, and a GPS ping every few seconds per rider
+  is not an event worth persisting, while a ~6 s poll is honest for a 5 km
+  delivery. It is never on the admin or delivery surfaces, nor on the
+  customer's order history list.
 - **SSR** for catalog/product pages: fast first paint on mid-range
   Android over 4G, and indexable for SEO.
 - Flows: location gate (5 km check) → browse/search → cart → address →
@@ -241,6 +303,18 @@ External: Paytm Payment Gateway (UPI payments) · Firebase Auth (phone OTP)
   hours); basic daily sales/orders dashboard.
 - Separate app from the storefront: different audience, auth, and
   release cadence — independently deployable.
+- **PWA:** installable so staff run it from the taskbar or home screen
+  without browser chrome, which is dead space on a screen showing a live
+  queue all day. Serwist worker, but the **opposite caching posture to
+  the storefront's: the app shell only, never an API response.** Staff act
+  on what the dashboard shows, so a cached order queue could mean picking
+  a cancelled order or handing a parcel to the wrong rider; offline it
+  says so instead. Safe to cache the shell because the HTML carries no
+  live data — it is client-rendered. Nothing matches the API, which also
+  keeps the worker out of the order queue's SSE stream, and leaves no
+  customer data in Cache Storage on a shared shop machine. Icon is the
+  brand shopfront tile, kept distinct from the storefront's basket and
+  the rider app's blue pin. Installability is a CI gate (§4.1).
 
 ---
 
@@ -299,7 +373,13 @@ Ecomm/
   retries; SSE clients auto-reconnect.
 
 **Scalability (the dial, when needed)**
-- Vertical first → resize the droplet (more CPU/RAM); trivial on DO.
+- Vertical first → resize the droplet (more CPU/RAM); trivial on DO. Six
+  containers share that box, so each has a `mem_limit` in
+  `docker-compose.prod.yml` and the API's heap is derived from its limit
+  (`MaxRAMPercentage`): after a resize, raise the limits to use the new RAM —
+  otherwise the box grows and nothing takes the extra. Unbounded, the ceiling
+  is not throughput but an OOM-killed container, which reads like a
+  performance problem and is a budgeting one.
 - Read load → cache headers + Postgres tuning; add Redis if measured.
 - Then horizontal/managed → move to a managed/HA setup (managed DB +
   multiple app instances behind a load balancer). This is **not** a
@@ -311,9 +391,10 @@ Ecomm/
     happens to hold that customer's connection, so behind a load balancer
     live tracking silently stops updating for most customers. Needs a
     shared pub/sub fan-out (Redis, or Postgres `LISTEN/NOTIFY`).
-  - `RateLimitFilter` counts per IP in a local `ConcurrentHashMap`, so N
-    instances mean N times the configured OTP/login limit. Needs a shared
-    counter.
+  - `RateLimitFilter` counts per IP in a local `ConcurrentHashMap`, and
+    `identity.internal.LoginAttemptLimiter` counts failed staff logins per
+    account the same way, so N instances mean N times both configured
+    limits. Both need a shared counter.
   - The Caffeine caches (§3.2) are per JVM, so one instance's eviction
     leaves the others serving the old store row until their TTL lapses —
     a staff closure would apply on some instances and not others. Needs a
@@ -332,8 +413,13 @@ Ecomm/
   per endpoint; admin app behind staff roles.
 - Paytm PG webhook/checksum verification; idempotent webhook handling.
 - Secrets in environment files with restricted permissions (never in the
-  repo); firewall (only 80/443 + restricted SSH); auto-TLS via Caddy;
-  rate limiting on OTP and checkout endpoints.
+  repo); firewall (only 80/443 + restricted SSH); auto-TLS via Caddy.
+- Auth abuse limits are **two layers**, because one IP is not one person:
+  many customers share a public address (shop WiFi, carrier CGNAT), so the
+  per-IP window on `/auth/*` is sized for a crowd signing in together, and
+  password guessing is bounded **per staff account** by a failed-attempt
+  throttle that a correct password clears. Tightening the per-IP number to
+  guard passwords instead would just answer 429 to real customers.
 
 **Observability**
 - Structured JSON logs (shipped/retained off-server); Spring Boot Actuator
@@ -405,11 +491,13 @@ multi-store, POS/ERP sync, native app. Each maps to an existing module or
 provider port, so it is additive — no rebuild of delivered functionality.
 
 **Engaged add-ons (Phase 2):**
-- *Delivery management (role-based, no GPS):* add a `DELIVERY` role in
+- *Delivery management (role-based):* add a `DELIVERY` role in
   `identity` and a small `delivery` context (assignment, delivery status,
   proof of delivery) with mobile-friendly pages in the existing PWA. The
-  `OUT_FOR_DELIVERY → DELIVERED` transitions move from staff to the
-  assigned delivery person. No separate app, no live location tracking.
+  `READY_FOR_DELIVERY → OUT_FOR_DELIVERY → DELIVERED` transitions move from
+  staff to the assigned delivery person. Originally scoped with no GPS; live rider
+  location was added later at the client's request — see §4.1 for the
+  design and the gate on who may see it.
 - *Sales & analytics dashboard incl. gross-profit %:* a read-model over
   order data. Uses the manually-maintained **cost price** on each product
   (`catalog`) and the per-line **COGS snapshot** in `orders` (above).

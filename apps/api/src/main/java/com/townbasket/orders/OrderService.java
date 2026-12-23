@@ -153,6 +153,47 @@ public interface OrderService {
     PagedResponse<OrderDto> listAgentOrders(Long agentId, String status, Pageable pageable);
 
     /**
+     * Delivery: the rider's own tally for one store day — orders they
+     * delivered and the Pay-on-Delivery cash they collected doing it. Zeros,
+     * never null, for a day with nothing. {@code day} is a calendar date in the
+     * store's zone (the application {@link java.time.Clock}); the caller
+     * normally passes today.
+     */
+    AgentDaySummary agentDaySummary(Long agentId, java.time.LocalDate day);
+
+    /**
+     * Delivery, dispatcher view: the same tally for the WHOLE STORE on one
+     * store day — every delivery made, whoever made it, and all the
+     * Pay-on-Delivery cash together. What an ADMIN signing into the delivery
+     * app is asking for; a rider must never be given this, since it is not
+     * theirs to reconcile.
+     *
+     * <p>Shares {@link AgentDaySummary}'s shape so the app renders one strip
+     * either way — the numbers differ in scope, not in meaning. Zeros, never
+     * null, for a day with nothing.
+     */
+    AgentDaySummary storeDaySummary(java.time.LocalDate day);
+
+    /**
+     * Delivery: the rider has collected the bag — READY_FOR_DELIVERY →
+     * OUT_FOR_DELIVERY. This is the rider's own transition, not the store's:
+     * the packer marks an order READY_FOR_DELIVERY when it is bagged on the
+     * counter, and only the person picking it up knows when it has actually
+     * left. It is also what starts everything the customer sees of the
+     * journey — the tracking map, the ETA and the delivery OTP all key off
+     * OUT_FOR_DELIVERY.
+     *
+     * <p>Idempotent for the assigned rider: an order they have already picked
+     * up is returned as-is rather than refused, so a tap whose response was
+     * lost on a bad connection can safely be repeated.
+     *
+     * @throws org.springframework.security.access.AccessDeniedException if the order is not assigned to {@code agentId}
+     * @throws com.townbasket.shared.BusinessRuleException if the order is not
+     *     waiting to be collected (mapped to 422)
+     */
+    OrderDto pickUp(Long orderId, Long agentId);
+
+    /**
      * Delivery: confirm delivery by OTP, verifying the order is assigned to this
      * agent first.
      *
@@ -168,4 +209,28 @@ public interface OrderService {
      * or cancel. Rejects orders not assigned to {@code agentId}.
      */
     OrderDto failDelivery(Long orderId, Long agentId, String reason);
+
+    /**
+     * Delivery: the rider's phone reports where they are. Overwrites their
+     * previous position — only the current one is kept, there is no track log.
+     * Stamped with the store clock, not the phone's.
+     *
+     * <p>Not tied to any order: a rider carries several at once, and each
+     * customer's tracking page reads the position back through their own
+     * order ({@link #getOrderByToken}), which is what gates who may see it.
+     *
+     * @param accuracyMeters the phone's radius estimate, or null if it gave none
+     * @throws IllegalArgumentException for a coordinate off the globe or a
+     *     negative accuracy (mapped to 400)
+     */
+    void recordAgentLocation(Long agentId, double lat, double lng, Double accuracyMeters);
+
+    /**
+     * Delivery: the rider has stopped sharing (queue empty, switched it off,
+     * signed out). Forgets their position outright rather than leaving a last
+     * known fix in the table — nothing reads it while they hold no
+     * OUT_FOR_DELIVERY order, so keeping it would be storage without purpose.
+     * A no-op if nothing is stored.
+     */
+    void clearAgentLocation(Long agentId);
 }

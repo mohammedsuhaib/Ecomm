@@ -101,9 +101,29 @@ class IdentityIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void reuseWithinGraceWindowIsARaceNotTheft() {
+        AuthResponse res = authService.phoneVerify(new PhoneVerifyRequest("dev:9999900006"));
+        TokenPair rotated = authService.refresh(new RefreshRequest(res.refreshToken()));
+
+        // A second request that raced the first arrives with the now-spent token.
+        // It is refused, but it must NOT take the person's other sessions down —
+        // the winner's new token has to keep working.
+        assertThatThrownBy(() -> authService.refresh(new RefreshRequest(res.refreshToken())))
+                .isInstanceOf(InvalidCredentialsException.class);
+
+        TokenPair next = authService.refresh(new RefreshRequest(rotated.refreshToken()));
+        assertThat(next.refreshToken()).isNotBlank();
+    }
+
+    @Test
     void reuseOfRevokedTokenRevokesWholeFamily() {
         AuthResponse res = authService.phoneVerify(new PhoneVerifyRequest("dev:9999900005"));
         TokenPair rotated = authService.refresh(new RefreshRequest(res.refreshToken()));
+
+        // Replayed well after the rotation (not within the race grace window — see
+        // reuseWithinGraceWindowIsARaceNotTheft), so push the rotation back in time.
+        jdbcTemplate.update(
+                "UPDATE identity.refresh_tokens SET rotated_at = now() - interval '5 minutes' WHERE rotated_at IS NOT NULL");
 
         // Replaying the already-rotated (revoked) token is treated as theft: the
         // request is rejected AND the whole token family is revoked (in its own
@@ -138,6 +158,43 @@ class IdentityIntegrationTest extends AbstractIntegrationTest {
         // Idempotent: logging out again (or an unknown token) is a no-op, no throw.
         authService.logout(new LogoutRequest(res.refreshToken()));
         authService.logout(new LogoutRequest("never-issued"));
+    }
+
+    @Test
+    void hasActiveSessionFollowsLoginLogoutAndRevocation() {
+        // What the notifications module asks before pushing to someone's phone:
+        // the browser subscription outlives the session, so this is the only
+        // thing that stops a signed-out device from being told about orders.
+        assertThat(authService.hasActiveSession(null)).isFalse();
+        assertThat(authService.hasActiveSession(-1L)).isFalse();
+
+        AuthResponse res = authService.phoneVerify(new PhoneVerifyRequest("dev:9999900007"));
+        Long userId = res.user().id();
+        assertThat(authService.hasActiveSession(userId)).isTrue();
+
+        // Rotation replaces the live token; the session continues.
+        TokenPair rotated = authService.refresh(new RefreshRequest(res.refreshToken()));
+        assertThat(authService.hasActiveSession(userId)).isTrue();
+
+        // A second device is its own session — signing out of one leaves the
+        // other signed in, so the person is still reachable.
+        AuthResponse second = authService.phoneVerify(new PhoneVerifyRequest("dev:9999900007"));
+        authService.logout(new LogoutRequest(rotated.refreshToken()));
+        assertThat(authService.hasActiveSession(userId)).isTrue();
+
+        // Last session out: now nothing should reach them.
+        authService.logout(new LogoutRequest(second.refreshToken()));
+        assertThat(authService.hasActiveSession(userId)).isFalse();
+
+        // An expired token is not a session either, even though it was never
+        // revoked — a phone that stopped being used goes quiet by itself.
+        AuthResponse stale = authService.phoneVerify(new PhoneVerifyRequest("dev:9999900008"));
+        Long staleUserId = stale.user().id();
+        assertThat(authService.hasActiveSession(staleUserId)).isTrue();
+        jdbcTemplate.update(
+                "UPDATE identity.refresh_tokens SET expires_at = now() - interval '1 day' WHERE user_id = ?",
+                staleUserId);
+        assertThat(authService.hasActiveSession(staleUserId)).isFalse();
     }
 
     @Test

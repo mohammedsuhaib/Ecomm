@@ -9,10 +9,20 @@ import LocationGate from './components/LocationGate';
 import StoreClosedBanner from './components/StoreClosedBanner';
 import CartProvider from './components/CartProvider';
 import AuthProvider from './components/AuthProvider';
+import ChunkErrorRecovery from './components/ChunkErrorRecovery';
+import InstallPrompt from './components/InstallPrompt';
+import StickyCartBar from './components/StickyCartBar';
+import { isNoIndex, siteUrl } from './lib/site';
 
 export async function generateMetadata(): Promise<Metadata> {
   const t = await getTranslations('metadata');
+  const locale = await getLocale();
   return {
+    // Everything relative in a page's metadata — canonicals, Open Graph
+    // images — is resolved against this. Without it Next emits relative OG
+    // image URLs, which no crawler or chat app will fetch, and the shop's
+    // shared links come out blank. Runtime value: see lib/site.ts.
+    metadataBase: new URL(siteUrl()),
     title: t('title'),
     description: t('description'),
     manifest: '/manifest.webmanifest',
@@ -22,6 +32,22 @@ export async function generateMetadata(): Promise<Metadata> {
       statusBarStyle: 'default',
       title: 'Town Basket',
     },
+    openGraph: {
+      type: 'website',
+      siteName: 'Town Basket',
+      title: t('title'),
+      description: t('description'),
+      locale: locale === 'kn' ? 'kn_IN' : 'en_IN',
+      url: '/',
+    },
+    twitter: {
+      card: 'summary_large_image',
+      title: t('title'),
+      description: t('description'),
+    },
+    // A non-production deployment says so in every page's head, on top of the
+    // X-Robots-Tag its proxy sends and the robots.txt it serves.
+    ...(isNoIndex() ? { robots: { index: false, follow: false } } : {}),
   };
 }
 
@@ -70,6 +96,11 @@ export default async function RootLayout({
             />
           </>
         )}
+        {/* Outside every provider and boundary: a chunk that goes missing
+            because a deploy landed under an open session fails in the router,
+            not in a render, so no error boundary sees it. Listens from here and
+            renders nothing. */}
+        <ChunkErrorRecovery />
         <NextIntlClientProvider locale={locale} messages={messages}>
           {/* LocationGate is the provider for the whole shell so the header's
               location pill can re-open it. It prompts for location on first
@@ -87,11 +118,18 @@ export default async function RootLayout({
                 {/* Sitewide: while the shop is shut, say so on every page
                     rather than letting the customer discover it at checkout. */}
                 <StoreClosedBanner />
+                {/* Offers the home-screen install where the browser can do
+                    one. Renders nothing once dismissed, or
+                    when already installed — see the component. Below the
+                    closed banner on purpose: trading hours outrank it. */}
+                <InstallPrompt />
                 <main id="main" className="wrap">
                   {/* SearchBar/useSearchParams need a Suspense boundary. */}
                   <Suspense fallback={null}>{children}</Suspense>
                 </main>
                 <Footer />
+                {/* Phones only: the way to the cart, kept under the thumb. */}
+                <StickyCartBar />
               </CartProvider>
             </AuthProvider>
           </LocationGate>

@@ -9,12 +9,14 @@ import com.townbasket.identity.AuthService;
 import com.townbasket.inventory.InventoryService;
 import com.townbasket.inventory.ReservationLine;
 import com.townbasket.orders.AddressDto;
+import com.townbasket.orders.AgentDaySummary;
 import com.townbasket.orders.AgentDeliveryStat;
 import com.townbasket.orders.OrderDto;
 import com.townbasket.orders.OrderItemDto;
 import com.townbasket.orders.OrderService;
 import com.townbasket.orders.OrderTimelineEntryDto;
 import com.townbasket.orders.PlaceOrderRequest;
+import com.townbasket.orders.RiderLocationDto;
 import com.townbasket.orders.TransitionRequest;
 import com.townbasket.payments.PaymentMethod;
 import com.townbasket.payments.PaymentResult;
@@ -40,7 +42,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +50,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
@@ -71,6 +75,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Transactional
 class OrderServiceImpl implements OrderService {
 
+    private static final Logger log = LoggerFactory.getLogger(OrderServiceImpl.class);
+
     private static final SecureRandom OTP_RANDOM = new SecureRandom();
 
     /**
@@ -80,8 +86,22 @@ class OrderServiceImpl implements OrderService {
      */
     private static final Duration CUSTOMER_CANCEL_WINDOW = Duration.ofMinutes(1);
 
+    /**
+     * How old a rider's last fix may be and still be shown to the customer.
+     *
+     * <p>A phone in a pocket, a dead battery or a dropped signal all stop the
+     * pings without any "stopped" message ever arriving, and the last position
+     * would otherwise sit on the customer's map indefinitely, looking live. The
+     * app reports every ~8 s, so three minutes is a generous allowance for a
+     * bad patch of coverage and still short enough that a frozen dot reads as
+     * "no location right now" rather than "the rider has stopped outside my
+     * neighbour's house".
+     */
+    private static final Duration RIDER_LOCATION_TTL = Duration.ofMinutes(3);
+
     private final OrderRepository orders;
     private final InvoiceSeriesRepository invoiceSeries;
+    private final AgentLocationRepository agentLocations;
     private final CartService cartService;
     private final CatalogService catalogService;
     private final ServiceabilityService serviceabilityService;
@@ -96,6 +116,7 @@ class OrderServiceImpl implements OrderService {
 
     OrderServiceImpl(OrderRepository orders,
                      InvoiceSeriesRepository invoiceSeries,
+                     AgentLocationRepository agentLocations,
                      CartService cartService,
                      CatalogService catalogService,
                      ServiceabilityService serviceabilityService,
@@ -108,6 +129,7 @@ class OrderServiceImpl implements OrderService {
                      @Value("${townbasket.invoice.series-prefix:TB}") String invoicePrefix) {
         this.orders = orders;
         this.invoiceSeries = invoiceSeries;
+        this.agentLocations = agentLocations;
         this.cartService = cartService;
         this.catalogService = catalogService;
         this.serviceabilityService = serviceabilityService;
@@ -212,11 +234,15 @@ class OrderServiceImpl implements OrderService {
             BigDecimal costPrice = catalogService.costPrice(item.variantId()).orElse(BigDecimal.ZERO);
             VariantTaxView tax = catalogService.taxInfo(item.variantId())
                     .orElse(new VariantTaxView(null, BigDecimal.ZERO));
+            // CGST and SGST come back equal per line (each the half-rate levy),
+            // so the invoice summary this sums into is balanced by construction
+            // — no per-order state needed to keep it that way.
             TaxBreakdown breakdown = taxService.fromInclusiveAmount(item.lineTotal(), tax.gstRatePercent());
             totalTax = totalTax.add(breakdown.totalTax());
             order.addItem(new OrderItemEntity(
                     item.variantId(), item.productName(), item.productNameKn(), item.label(),
-                    item.unitPrice(), costPrice, item.qty(), item.lineTotal(),
+                    item.unitPrice(), catalogService.mrp(item.variantId()).orElse(null),
+                    costPrice, item.qty(), item.lineTotal(),
                     tax.hsnCode(), tax.gstRatePercent(),
                     breakdown.taxableValue(), breakdown.cgst(), breakdown.sgst()));
         }
@@ -250,6 +276,15 @@ class OrderServiceImpl implements OrderService {
 
         cartService.markCheckedOut(cart.cartId());
 
+        // The order log is the trail for "what happened to order X?", which is
+        // how every support question and every reconciliation starts. Ids, the
+        // customer-facing code, money and payment state only — never the
+        // customer's name, phone or address, which are all a query away for
+        // anyone who is actually entitled to them.
+        log.info("Order {} ({}) placed: {} item(s), total {}, {} {}",
+                saved.getId(), saved.getPublicCode(), saved.getItems().size(),
+                saved.getTotal(), method, saved.getPaymentStatus());
+
         // Customer-facing response: carries the tracking token; the OTP stays
         // hidden until OUT_FOR_DELIVERY (so it is null here at placement).
         return toDto(saved, true);
@@ -260,9 +295,14 @@ class OrderServiceImpl implements OrderService {
     public Optional<OrderDto> getOrderByToken(UUID trackingToken, Long userId) {
         // Owner-scoped: a non-owner (or a legacy ownerless order) reads as "no
         // such order" — never as a 403 that would confirm the token is real.
+        //
+        // This is the ONE read that carries the rider's position: it is the
+        // tracking page, it is owner-scoped, and it is one order — so the
+        // lookup is one row and there is no N+1 as there would be on the
+        // history list (which passes no location, see listUserOrders).
         return orders.findByPublicToken(trackingToken)
                 .filter(o -> userId != null && userId.equals(o.getUserId()))
-                .map(o -> toDto(o, true));
+                .map(o -> toDto(o, true, riderLocationFor(o)));
     }
 
     @Override
@@ -290,8 +330,19 @@ class OrderServiceImpl implements OrderService {
                     .orElseThrow(() -> new IllegalStateException(
                             "Invoice series row missing for financial year " + fy))
                     .nextSeq();
+            // The supplier GSTIN is read once, here, and stamped on the order
+            // with the number. Staff can change it from the admin store card
+            // (it is a store setting, not config), so an invoice has to keep
+            // the one it was issued under — the PDF is re-rendered on every
+            // download.
+            String gstin = serviceabilityService.activeStore()
+                    .map(StoreDto::gstin)
+                    .orElse(null);
             order.markInvoiced(
-                    InvoiceNumbers.format(invoicePrefix, fy, sequence), Instant.now(clock));
+                    InvoiceNumbers.format(invoicePrefix, fy, sequence), Instant.now(clock), gstin);
+            log.info("Invoice {} issued for order {} ({}) under GSTIN {}",
+                    order.getInvoiceNumber(), order.getId(), order.getPublicCode(),
+                    gstin == null ? "(none — store not registered)" : gstin);
         }
         return toDto(order, true);
     }
@@ -456,6 +507,18 @@ class OrderServiceImpl implements OrderService {
             throw new BusinessRuleException("Illegal transition " + from + " -> " + to);
         }
         if (to == OrderStatus.DELIVERED) {
+            // A delivery has to belong to a rider. Not a formality: the COD
+            // branch below marks the order PAID, i.e. records that cash was
+            // taken, and the rider's day summary sums that cash with
+            // `WHERE assigned_agent_id = ?`. An order delivered with nobody
+            // assigned is therefore money booked as collected that appears in
+            // no rider's total and nobody has to hand over — invisible in
+            // exactly the report built to reconcile it.
+            if (order.getAssignedAgentId() == null) {
+                throw new BusinessRuleException(
+                        "Assign a rider before marking this order delivered — the delivery, "
+                                + "and any cash collected for it, are recorded against them.");
+            }
             if (request.deliveryOtp() == null || !request.deliveryOtp().equals(order.getDeliveryOtp())) {
                 throw new BusinessRuleException("Delivery OTP does not match");
             }
@@ -480,10 +543,23 @@ class OrderServiceImpl implements OrderService {
         if (to == OrderStatus.CONFIRMED) {
             events.publishEvent(new OrderConfirmed(order.getId(), order.getPublicCode(), order.getStoreId()));
         } else if (to == OrderStatus.DELIVERED) {
-            events.publishEvent(new OrderDelivered(order.getId(), order.getPublicCode(), order.getStoreId()));
+            events.publishEvent(new OrderDelivered(order.getId(), order.getPublicCode(), order.getStoreId(),
+                    order.getItems().stream()
+                            .map(i -> new OrderDelivered.Line(i.getVariantId(), i.getQty()))
+                            .toList()));
         } else if (to == OrderStatus.CANCELLED) {
             events.publishEvent(new OrderCancelled(
                     order.getId(), order.getPublicCode(), order.getStoreId(), request.reason()));
+        }
+
+        // One line per state change, so an order's whole history is greppable by
+        // its id. DELIVERY_FAILED and CANCELLED carry the reason staff typed,
+        // because that is the part nobody can reconstruct afterwards.
+        if (to == OrderStatus.DELIVERY_FAILED || to == OrderStatus.CANCELLED) {
+            log.info("Order {} ({}): {} -> {} ({})",
+                    order.getId(), order.getPublicCode(), from, to, request.reason());
+        } else {
+            log.info("Order {} ({}): {} -> {}", order.getId(), order.getPublicCode(), from, to);
         }
 
         // Admin surface: never expose the delivery OTP.
@@ -530,7 +606,18 @@ class OrderServiceImpl implements OrderService {
         }
         // Off duty is the rider's own switch: they keep what they hold, but a
         // NEW job must not land on someone who has gone home.
-        if (agentId != null && !authService.isAvailableDeliveryAgent(agentId)) {
+        //
+        // An order that is ALREADY out is not a new job. Assigning there is
+        // recording who has the goods — and it has to stay possible, because
+        // DELIVERED now requires an assignment: an order that went out
+        // unassigned, or whose rider went off duty at the end of the shift
+        // before anyone marked it delivered, would otherwise have no way to be
+        // completed at all. Cancelling a delivery that physically happened is
+        // not an acceptable only-option, so the on-duty rule is relaxed once
+        // the goods have left the shop.
+        boolean alreadyOut = status == OrderStatus.OUT_FOR_DELIVERY
+                || status == OrderStatus.DELIVERY_FAILED;
+        if (agentId != null && !alreadyOut && !authService.isAvailableDeliveryAgent(agentId)) {
             throw new BusinessRuleException(
                     "That rider is off duty right now — pick another, or ask them to go on duty.");
         }
@@ -543,6 +630,10 @@ class OrderServiceImpl implements OrderService {
             events.publishEvent(new OrderAssigned(
                     order.getId(), order.getPublicCode(), order.getStoreId(), agentId, previousAgentId,
                     status.name(), order.getAddressLine()));
+            // Who is carrying what is the question asked when a parcel goes
+            // missing, and the previous holder is half the answer.
+            log.info("Order {} ({}) assigned to rider {} (was {}) while {}",
+                    order.getId(), order.getPublicCode(), agentId, previousAgentId, status);
         }
         return toDto(order, false);
     }
@@ -556,6 +647,51 @@ class OrderServiceImpl implements OrderService {
                         agentId, parseStatus(status), pageable);
         // Agent surface: never expose the OTP — they collect it from the customer.
         return PagedResponse.of(page, o -> toDto(o, false));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public AgentDaySummary agentDaySummary(Long agentId, LocalDate day) {
+        OrderRepository.AgentDayRow row =
+                orders.summarizeAgentDeliveries(agentId, startOfStoreDay(day), startOfStoreDay(day.plusDays(1)));
+        return new AgentDaySummary(day, row.getDeliveries(), row.getCodOrders(), row.getCodAmount());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public AgentDaySummary storeDaySummary(LocalDate day) {
+        OrderRepository.AgentDayRow row =
+                orders.summarizeAllDeliveries(startOfStoreDay(day), startOfStoreDay(day.plusDays(1)));
+        return new AgentDaySummary(day, row.getDeliveries(), row.getCodOrders(), row.getCodAmount());
+    }
+
+    /**
+     * Midnight on {@code day} in the STORE's zone, not UTC.
+     *
+     * <p>The window has to be the day people lived: a shift that ends at 21:30
+     * IST is one day's takings, and bucketing by the UTC date would split it —
+     * IST is UTC+5:30, so every delivery between 00:00 and 05:29 IST falls on
+     * the previous UTC date. Settling up would then be reconciling against a
+     * figure that starts halfway through the morning.
+     */
+    private Instant startOfStoreDay(LocalDate day) {
+        ZoneId zone = clock.getZone();
+        return day.atStartOfDay(zone).toInstant();
+    }
+
+    @Override
+    public OrderDto pickUp(Long orderId, Long agentId) {
+        requireAssignedTo(orderId, agentId);
+        OrderEntity order = orders.findById(orderId).orElseThrow();
+        // Already picked up BY THIS RIDER: return it instead of refusing. The
+        // button is tapped on a phone in a shop doorway, and a reply lost on
+        // the way back would otherwise leave the rider holding a bag the app
+        // says they cannot take. requireAssignedTo above is what makes this
+        // safe — it is this rider's own order either way.
+        if (order.getStatus() == OrderStatus.OUT_FOR_DELIVERY) {
+            return toDto(order, false);
+        }
+        return transition(orderId, new TransitionRequest("OUT_FOR_DELIVERY", null, null));
     }
 
     @Override
@@ -578,8 +714,59 @@ class OrderServiceImpl implements OrderService {
         OrderEntity order = orders.findById(orderId)
                 .orElseThrow(() -> new ResourceNotFoundException("Order not found: " + orderId));
         if (order.getAssignedAgentId() == null || !order.getAssignedAgentId().equals(agentId)) {
+            // A rider acting on an order that is not theirs. Usually a stale
+            // queue on a phone that has been offline — but it is a refused
+            // authorisation either way, and the pair of ids says which it was.
+            log.warn("Rider {} refused action on order {}: assigned to {}",
+                    agentId, orderId, order.getAssignedAgentId());
             throw new AccessDeniedException("This order is not assigned to you.");
         }
+    }
+
+    @Override
+    public void recordAgentLocation(Long agentId, double lat, double lng, Double accuracyMeters) {
+        // The phone's Geolocation API hands over doubles; anything outside the
+        // globe, or NaN from a failed parse, is a client bug and is refused
+        // rather than stored where the customer's map would try to draw it.
+        if (!Double.isFinite(lat) || lat < -90 || lat > 90) {
+            throw new IllegalArgumentException("lat must be between -90 and 90");
+        }
+        if (!Double.isFinite(lng) || lng < -180 || lng > 180) {
+            throw new IllegalArgumentException("lng must be between -180 and 180");
+        }
+        if (accuracyMeters != null && (!Double.isFinite(accuracyMeters) || accuracyMeters < 0)) {
+            throw new IllegalArgumentException("accuracyMeters must be zero or more");
+        }
+        // Store clock, deliberately: the freshness check in riderLocationFor
+        // compares against the same clock, so a phone with its time wrong can
+        // neither age a live fix out nor keep a dead one alive.
+        agentLocations.upsert(agentId, lat, lng, accuracyMeters, Instant.now(clock));
+    }
+
+    @Override
+    public void clearAgentLocation(Long agentId) {
+        agentLocations.findById(agentId).ifPresent(agentLocations::delete);
+    }
+
+    /**
+     * The assigned rider's position for the customer's tracking view, or null.
+     *
+     * <p>Every one of these conditions is a deliberate gate, not a null check:
+     * the order must be OUT_FOR_DELIVERY (before that the rider is not driving
+     * to this customer, even if already assigned; after it there is nothing to
+     * watch), a rider must be assigned, they must have reported at all, and the
+     * report must be fresh (see {@link #RIDER_LOCATION_TTL}). Only the tracking
+     * read calls this — see {@link #getOrderByToken}.
+     */
+    private RiderLocationDto riderLocationFor(OrderEntity o) {
+        if (o.getStatus() != OrderStatus.OUT_FOR_DELIVERY || o.getAssignedAgentId() == null) {
+            return null;
+        }
+        Instant freshAfter = Instant.now(clock).minus(RIDER_LOCATION_TTL);
+        return agentLocations.findById(o.getAssignedAgentId())
+                .filter(l -> !l.getRecordedAt().isBefore(freshAfter))
+                .map(l -> new RiderLocationDto(l.getLat(), l.getLng(), l.getRecordedAt()))
+                .orElse(null);
     }
 
     private void validateRequest(PlaceOrderRequest request) {
@@ -663,24 +850,40 @@ class OrderServiceImpl implements OrderService {
         return s == null || s.isBlank();
     }
 
+    /** Map an order to its public DTO with no rider position — every read but the tracking page. */
+    private OrderDto toDto(OrderEntity o, boolean customerFacing) {
+        return toDto(o, customerFacing, null);
+    }
+
     /**
      * Map an order to its public DTO.
      *
      * @param customerFacing when {@code true} (the tracking endpoint) the delivery
      *     OTP is included <em>only</em> while the order is OUT_FOR_DELIVERY;
      *     when {@code false} (admin surface) the OTP is never included.
+     * @param riderLocation the assigned rider's fresh position, or null. The
+     *     caller decides — only {@link #getOrderByToken} ever passes one, having
+     *     applied the gates in {@link #riderLocationFor}; this method does not
+     *     look it up itself so that the list reads stay one query.
      */
-    private OrderDto toDto(OrderEntity o, boolean customerFacing) {
+    private OrderDto toDto(OrderEntity o, boolean customerFacing, RiderLocationDto riderLocation) {
         List<OrderItemDto> items = o.getItems().stream()
                 // NOTE: cost price (COGS) is intentionally NOT mapped — internal only.
                 .map(i -> new OrderItemDto(i.getProductName(), i.getProductNameKn(), i.getLabel(),
-                        i.getUnitPrice(), i.getQty(), i.getLineTotal(),
+                        i.getUnitPrice(), i.getMrp(), i.getQty(), i.getLineTotal(),
                         i.getHsnCode(), i.getGstRate(),
                         i.getTaxableValue(), i.getCgst(), i.getSgst()))
                 .toList();
         List<OrderTimelineEntryDto> timeline = o.getEvents().stream()
                 .map(e -> new OrderTimelineEntryDto(e.getToStatus(), e.getAt(), e.getReason()))
                 .toList();
+        // What the customer saved against the printed price. Only lines whose
+        // recorded MRP is above what was charged count, so a missing MRP (older
+        // orders) or one below the price adds nothing rather than going negative.
+        BigDecimal savings = o.getItems().stream()
+                .filter(i -> i.getMrp() != null && i.getMrp().compareTo(i.getUnitPrice()) > 0)
+                .map(i -> i.getMrp().subtract(i.getUnitPrice()).multiply(BigDecimal.valueOf(i.getQty())))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
         // The delivery OTP is the proof-of-delivery / COD-fraud code. It is exposed
         // to the customer ONLY while the order is OUT_FOR_DELIVERY (staff collect it
         // at handover) and is NEVER returned on the admin surface (customerFacing ==
@@ -708,6 +911,9 @@ class OrderServiceImpl implements OrderService {
                 timeline,
                 o.getAssignedAgentId(),
                 o.getInvoiceNumber(),
-                o.getInvoicedAt());
+                o.getInvoicedAt(),
+                o.getInvoiceGstin(),
+                riderLocation,
+                savings);
     }
 }

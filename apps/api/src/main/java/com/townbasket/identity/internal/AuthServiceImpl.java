@@ -1,9 +1,11 @@
 package com.townbasket.identity.internal;
 
+import com.townbasket.identity.AccountDeactivatedException;
 import com.townbasket.identity.AddressInput;
 import com.townbasket.identity.AuthResponse;
 import com.townbasket.identity.AuthService;
 import com.townbasket.identity.CreateDeliveryAgentRequest;
+import com.townbasket.identity.CreateStaffRequest;
 import com.townbasket.identity.DeliveryAgentDto;
 import com.townbasket.identity.InvalidCredentialsException;
 import com.townbasket.identity.LogoutRequest;
@@ -38,9 +40,11 @@ import org.springframework.transaction.annotation.Transactional;
  * {@link InvalidCredentialsException} (mapped to 401) with no detail about which
  * factor failed. No tokens, hashes or passwords are ever logged.
  *
- * <p>Follow-up (documented, not implemented): rate-limiting on the OTP/login
- * endpoints. At ~100 orders/day there is no Redis; a simple per-phone/IP
- * in-memory or DB counter is the intended add-on if abuse appears.
+ * <p>Abuse limits are two-layered, both in-memory (one JVM, no Redis): the edge
+ * filter caps requests per client IP across the whole auth surface, and
+ * {@link LoginAttemptLimiter} caps FAILED password attempts per staff account
+ * here — see that class for why one IP bucket alone cannot do both jobs when a
+ * crowd shares a public IP.
  */
 @Service
 @Transactional
@@ -50,11 +54,20 @@ class AuthServiceImpl implements AuthService {
 
     private final UserRepository users;
     private final AddressRepository addresses;
+    /**
+     * How long after a rotation the spent token may be presented again without
+     * being treated as theft. Long enough for a racing request or a retry on a
+     * flaky mobile connection; short enough that a stolen token replayed later
+     * still revokes every session.
+     */
+    static final java.time.Duration REFRESH_REUSE_GRACE = java.time.Duration.ofSeconds(30);
+
     private final RefreshTokenRepository refreshTokens;
     private final RefreshTokenRevoker refreshTokenRevoker;
     private final JwtTokenService tokens;
     private final PhoneTokenVerifier phoneVerifier;
     private final PasswordEncoder passwordEncoder;
+    private final LoginAttemptLimiter loginAttempts;
 
     AuthServiceImpl(UserRepository users,
                     AddressRepository addresses,
@@ -62,7 +75,8 @@ class AuthServiceImpl implements AuthService {
                     RefreshTokenRevoker refreshTokenRevoker,
                     JwtTokenService tokens,
                     PhoneTokenVerifier phoneVerifier,
-                    PasswordEncoder passwordEncoder) {
+                    PasswordEncoder passwordEncoder,
+                    LoginAttemptLimiter loginAttempts) {
         this.users = users;
         this.addresses = addresses;
         this.refreshTokens = refreshTokens;
@@ -70,6 +84,7 @@ class AuthServiceImpl implements AuthService {
         this.tokens = tokens;
         this.phoneVerifier = phoneVerifier;
         this.passwordEncoder = passwordEncoder;
+        this.loginAttempts = loginAttempts;
     }
 
     @Override
@@ -94,8 +109,14 @@ class AuthServiceImpl implements AuthService {
                     }
                     return existing;
                 })
-                .orElseGet(() -> users.saveAndFlush(
-                        UserEntity.customer(phone, verified.firebaseUid())));
+                .orElseGet(() -> {
+                    UserEntity created = users.saveAndFlush(
+                            UserEntity.customer(phone, verified.firebaseUid()));
+                    // Signup, which is worth counting. By id only — a phone
+                    // number is the customer's, and logs are not the place for it.
+                    log.info("New customer account {} created by phone login", created.getId());
+                    return created;
+                });
 
         return issueAuthResponse(user);
     }
@@ -105,16 +126,46 @@ class AuthServiceImpl implements AuthService {
         if (request == null || isBlank(request.email()) || isBlank(request.password())) {
             throw new InvalidCredentialsException("Invalid email or password");
         }
-        UserEntity user = users.findByEmail(request.email().trim().toLowerCase()).orElse(null);
+        String email = request.email().trim().toLowerCase();
+        // Per-account failure budget, checked before any BCrypt work so a
+        // locked-out account is cheap to refuse (429, not 401).
+        loginAttempts.check(email);
+
+        UserEntity user = users.findByEmail(email).orElse(null);
         // Constant-ish work even when the user is missing isn't critical here; the
         // single error message already avoids enumeration.
         if (user == null
                 || user.getRole() == Role.CUSTOMER
-                || !user.isActive()
                 || user.getPasswordHash() == null
                 || !passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+            loginAttempts.recordFailure(email);
+            // By id, never by email: an operator needs to know WHICH account is
+            // being guessed at, and the id says that without putting a login
+            // name in the logs. An unknown email has no id to report, which is
+            // itself the useful signal (someone guessing at accounts).
+            if (user == null) {
+                log.warn("Staff login failed: no such account");
+            } else {
+                log.warn("Staff login failed for user {} ({})", user.getId(), user.getRole());
+            }
             throw new InvalidCredentialsException("Invalid email or password");
         }
+        // Checked AFTER the password, deliberately: the right password on a
+        // switched-off account earns a truthful answer (403, "deactivated") so a
+        // rider isn't sent off to reset a password that was never the problem;
+        // a wrong password on the same account stays a plain 401, so the
+        // active/inactive state of an account cannot be probed without the
+        // credential. Neither a guess nor a success for the throttle: the
+        // failure count is left exactly as it was.
+        if (!user.isActive()) {
+            // The password was right, so this is a real person locked out — not
+            // an attack. Worth seeing when a rider reports they cannot sign in.
+            log.warn("Staff login refused: user {} ({}) is deactivated", user.getId(), user.getRole());
+            throw new AccountDeactivatedException(
+                    "Your account has been deactivated. Please contact the store manager.");
+        }
+        loginAttempts.clear(email);
+        log.info("Staff login: user {} ({})", user.getId(), user.getRole());
         return issueAuthResponse(user);
     }
 
@@ -132,6 +183,24 @@ class AuthServiceImpl implements AuthService {
         // family (in its own committed transaction) and reject. Distinguished from a
         // merely expired token, which is just rejected.
         if (stored.isRevoked()) {
+            // Spent a moment ago by a rotation, not replayed: the second half of a
+            // race between two requests holding the same token (two tabs, or a
+            // phone waking up and firing several calls at once). Reject it, but
+            // leave the person's sessions alone — revoking them all here is what
+            // used to sign people out of everything for no reason. The caller
+            // that won the race holds the new token.
+            if (stored.wasJustRotated(Instant.now(), REFRESH_REUSE_GRACE)) {
+                log.info("Refresh token presented again {}s after rotation for user {} — treating as a race, not reuse",
+                        REFRESH_REUSE_GRACE.toSeconds(), stored.getUserId());
+                throw new InvalidCredentialsException("Invalid refresh token");
+            }
+            // The one security event in here that is not routine: either a token
+            // was stolen and replayed, or a client is retrying a rotation it
+            // already completed. Every session of that user is now dead, so the
+            // person is about to be bounced to the login screen — log it loudly
+            // enough to explain that to them.
+            log.warn("Refresh token REUSE detected for user {} — revoking all of their sessions",
+                    stored.getUserId());
             refreshTokenRevoker.revokeFamily(stored.getUserId());
             throw new InvalidCredentialsException("Invalid refresh token");
         }
@@ -144,11 +213,12 @@ class AuthServiceImpl implements AuthService {
         // by riding its still-valid refresh token (staffLogin already blocks this on
         // the password path).
         if (!user.isActive()) {
+            log.warn("Refresh refused: user {} is deactivated", user.getId());
             throw new InvalidCredentialsException("Invalid refresh token");
         }
 
-        // Rotate: revoke the presented token, mint a fresh pair.
-        stored.revoke();
+        // Rotate: spend the presented token (noting when), mint a fresh pair.
+        stored.rotate(Instant.now());
         String access = tokens.issueAccessToken(user.getId(), user.getRole());
         String refresh = newStoredRefreshToken(user.getId());
         return new TokenPair(access, refresh);
@@ -160,7 +230,13 @@ class AuthServiceImpl implements AuthService {
             return; // Idempotent: nothing to revoke.
         }
         String hash = tokens.hashRefreshToken(request.refreshToken());
-        refreshTokens.findByTokenHash(hash).ifPresent(RefreshTokenEntity::revoke);
+        refreshTokens.findByTokenHash(hash).ifPresent(token -> {
+            token.revoke();
+            // Worth a line: this is what silences that person's push
+            // notifications (AuthService#hasActiveSession), so "why did the
+            // alerts stop?" is answerable from the log.
+            log.info("Logout: session ended for user {}", token.getUserId());
+        });
     }
 
     @Override
@@ -316,7 +392,19 @@ class AuthServiceImpl implements AuthService {
                 .orElseThrow(() -> new ResourceNotFoundException("Delivery agent not found: " + agentId));
         agent.setActive(active);
         agent.touch();
-        return toDeliveryAgentDto(users.saveAndFlush(agent));
+        DeliveryAgentDto dto = toDeliveryAgentDto(users.saveAndFlush(agent));
+        if (!active) {
+            // Switching a rider off must end their session, not just block the
+            // next login: refresh() already refuses inactive users, but a phone
+            // that never has to refresh (active token still valid) would carry on
+            // until it expired. Revoking the family means the next refresh fails
+            // and the app returns to the login screen, where the truthful
+            // "deactivated" message waits. Access tokens run out within 15
+            // minutes. Same treatment resetPassword gives a changed credential.
+            refreshTokenRevoker.revokeFamily(agent.getId());
+        }
+        log.info("Delivery agent {} switched {}", agent.getId(), active ? "ON" : "OFF");
+        return dto;
     }
 
     @Override
@@ -324,9 +412,63 @@ class AuthServiceImpl implements AuthService {
     public List<StaffMemberDto> listStaff() {
         List<UserEntity> staff = new ArrayList<>(users.findByRoleOrderByNameAsc(Role.ADMIN));
         staff.addAll(users.findByRoleOrderByNameAsc(Role.STORE_STAFF));
-        return staff.stream()
-                .map(u -> new StaffMemberDto(u.getId(), u.getName(), u.getEmail(), u.getRole().name(), u.isActive()))
-                .toList();
+        return staff.stream().map(AuthServiceImpl::toStaffMemberDto).toList();
+    }
+
+    @Override
+    public StaffMemberDto createStaff(CreateStaffRequest request) {
+        if (request == null || isBlank(request.name())) {
+            throw new IllegalArgumentException("name is required");
+        }
+        if (isBlank(request.email()) || !request.email().contains("@")) {
+            throw new IllegalArgumentException("a valid email is required");
+        }
+        if (request.password() == null || request.password().length() < 8) {
+            throw new IllegalArgumentException("password must be at least 8 characters");
+        }
+        Role role = parseStaffRole(request.role());
+        String email = request.email().trim().toLowerCase();
+        if (users.existsByEmail(email)) {
+            throw new BusinessRuleException("That email is already in use");
+        }
+        UserEntity staff = UserEntity.staff(
+                role, request.name().trim(), email, passwordEncoder.encode(request.password()));
+        UserEntity saved = users.saveAndFlush(staff);
+        // Worth a log line for the same reason resetPassword has one: granting
+        // someone a password login to the admin surface is an authority change,
+        // and an ADMIN created this way can go on to create more.
+        log.info("Staff account {} ({}) created", saved.getId(), saved.getRole());
+        return toStaffMemberDto(saved);
+    }
+
+    /**
+     * STORE_STAFF or ADMIN, case-insensitively. Anything else is a 400 naming
+     * the accepted values — including DELIVERY_AGENT and CUSTOMER, which are
+     * real roles but not creatable here, so the message says where to go
+     * instead rather than just refusing.
+     */
+    private static Role parseStaffRole(String raw) {
+        if (isBlank(raw)) {
+            throw new IllegalArgumentException("role is required (STORE_STAFF or ADMIN)");
+        }
+        Role role;
+        try {
+            role = Role.valueOf(raw.trim().toUpperCase());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Unknown role: " + raw + " (expected STORE_STAFF or ADMIN)");
+        }
+        if (role == Role.DELIVERY_AGENT) {
+            throw new IllegalArgumentException(
+                    "Onboard delivery agents through POST /admin/delivery-agents");
+        }
+        if (role != Role.STORE_STAFF && role != Role.ADMIN) {
+            throw new IllegalArgumentException("role must be STORE_STAFF or ADMIN, not " + role);
+        }
+        return role;
+    }
+
+    private static StaffMemberDto toStaffMemberDto(UserEntity u) {
+        return new StaffMemberDto(u.getId(), u.getName(), u.getEmail(), u.getRole().name(), u.isActive());
     }
 
     @Override
@@ -384,6 +526,13 @@ class AuthServiceImpl implements AuthService {
     public boolean isAvailableDeliveryAgent(Long userId) {
         return userId != null
                 && users.existsByIdAndRoleAndActiveTrueAndOnDutyTrue(userId, Role.DELIVERY_AGENT);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public boolean hasActiveSession(Long userId) {
+        return userId != null
+                && refreshTokens.existsByUserIdAndRevokedFalseAndExpiresAtAfter(userId, Instant.now());
     }
 
     @Override

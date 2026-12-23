@@ -36,6 +36,24 @@ body {
   background: var(--bg);
   line-height: 1.55;
   font-size: 16px;
+  /* Sticky footer. Without this the footer sat wherever the content ended, and
+     on a short page — the empty cart, /offline, a search with no results, the
+     error screen — the rest of the viewport below it stayed blank white. On a
+     tablet that is most of the screen, and because the footer is dark the gap
+     reads as "something failed to load after the footer" rather than as an
+     empty page.
+     `main` takes the slack (see .wrap below), so the footer lands on the
+     bottom edge when the page is short and flows normally when it is long.
+     100dvh, not 100vh: mobile Safari's 100vh counts the collapsing toolbar,
+     which leaves the page a little taller than the screen and makes it jiggle
+     on first scroll.
+     Safe to put on body because every provider in layout.tsx renders a
+     fragment — body's real children are the header, the closed banner, main
+     and the footer. Wrap any of them in an element and this rule has to move
+     onto that element. */
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
 }
 
 a {
@@ -52,6 +70,18 @@ a:hover {
   max-width: var(--max);
   margin: 0 auto;
   padding: 1rem 1.25rem;
+  /* Absorb the leftover height so the footer is pushed to the bottom of a
+     short page. `1 0 auto`, not `1`: a flex-basis of 0 would let a LONG page's
+     content be squashed toward the viewport height instead of overflowing
+     normally, which is the opposite failure. Only <main> carries .wrap. */
+  flex: 1 0 auto;
+  /* Required, not belt-and-braces: an auto margin on the cross axis suppresses
+     a flex item's default `stretch`, so with `margin: 0 auto` this would
+     shrink to its content width instead of filling the column — collapsing the
+     product grid to whatever one row happens to need. An explicit width
+     restores the full column, max-width still caps it, and the auto margins go
+     back to doing only what they are there for: centring the capped box. */
+  width: 100%;
 }
 
 /* ---- Header ---- */
@@ -118,6 +148,13 @@ a:hover {
   .header-search {
     order: 0;
     width: auto;
+    /* A smaller starting width (it still grows to fill the row): the larger
+       cart button needs the room, and a wrapped header drops it onto a second
+       line on a normal laptop screen. */
+    flex-basis: 160px;
+    /* Without this a flex item never shrinks below its content's natural width
+       (the input's default size), so the smaller basis above would be ignored. */
+    min-width: 0;
   }
 }
 
@@ -231,37 +268,90 @@ a:hover {
   margin: 1.5rem 0 0.85rem;
 }
 
-/* ---- Category grid ---- */
+/* ---- Category grid ----
+   The first thing under the banner, so it is built to be seen and tapped: big
+   round pictures on a soft colour halo, four to a row on a phone so all the
+   aisles are visible without a long scroll. The halo colours cycle through a
+   fixed set of pastels (no per-category data needed) to give the grid some life
+   without any one tile shouting. */
 .category-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 0.85rem;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1rem 0.5rem;
+}
+@media (min-width: 560px) {
+  .category-grid {
+    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+    gap: 1.25rem 0.85rem;
+  }
 }
 .category-card {
+  --halo: #dcefdd;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.5rem;
-  padding: 1rem 0.75rem;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  gap: 0.45rem;
+  padding: 0;
+  background: none;
+  border: none;
   text-align: center;
   color: var(--text);
-  transition: border-color 0.15s, transform 0.05s;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.25;
+  transition: transform 0.05s;
 }
+.category-card:nth-child(6n + 2) { --halo: #ffe8c7; }
+.category-card:nth-child(6n + 3) { --halo: #d3e8fb; }
+.category-card:nth-child(6n + 4) { --halo: #f9d3df; }
+.category-card:nth-child(6n + 5) { --halo: #ead5f0; }
+.category-card:nth-child(6n + 6) { --halo: #fdf3b8; }
 .category-card:hover {
-  border-color: var(--green);
   color: var(--green-dark);
 }
+.category-card .cat-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 1;
+  /* A tinted rounded square holding a round picture: a colour block that reads
+     as a button and matches the tiles customers know from other quick-commerce
+     apps. (The category pictures are circles saved as JPEGs with black corners,
+     so they are clipped round rather than filling the square.) */
+  border-radius: 18px;
+  background: var(--halo);
+  padding: 9%;
+  transition: box-shadow 0.15s;
+}
+.category-card:hover .cat-tile {
+  box-shadow: 0 0 0 2px var(--green);
+}
 .category-card .cat-emoji {
-  font-size: 1.6rem;
+  font-size: 2rem;
 }
 .category-card img {
-  width: 56px;
-  height: 56px;
+  width: 100%;
+  height: 100%;
   object-fit: cover;
   border-radius: 50%;
+}
+/* Long names ("Dry fruits, Spices & Masalas") wrap and then stop, so one very
+   long name cannot make its row much taller than the rest. Three lines on a
+   phone, where four tiles share the width, so nothing is cut short. */
+.category-card .cat-name {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: break-word;
+  font-size: 0.78rem;
+}
+@media (min-width: 560px) {
+  .category-card .cat-name {
+    -webkit-line-clamp: 2;
+    font-size: 0.8rem;
+  }
 }
 
 /* ---- Product grid ---- */
@@ -591,6 +681,8 @@ a:hover {
   padding: 1.25rem;
 }
 .gate-card {
+  max-height: calc(100vh - 2.5rem);
+  overflow-y: auto;
   background: #fff;
   border-radius: 16px;
   max-width: 440px;
@@ -622,6 +714,120 @@ a:hover {
   padding: 0.55rem 0.7rem;
   font-size: 1rem;
 }
+.gate-saved {
+  margin: 1rem 0 0.4rem;
+}
+.gate-saved-title,
+.gate-section-title {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+  color: var(--text);
+}
+.gate-section-title {
+  margin-top: 0.4rem;
+}
+.gate-saved ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.gate-saved li + li {
+  border-top: 1px dashed var(--border);
+}
+.gate-saved-btn {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  border: none;
+  background: var(--bg);
+  padding: 0.7rem 0.85rem;
+  font: inherit;
+  cursor: pointer;
+}
+.gate-saved-btn:hover:not(:disabled) {
+  background: var(--green-light);
+}
+.gate-saved-btn.is-out {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+.gate-saved-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.gate-saved-dist {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.gate-tag {
+  font-size: 0.72rem;
+  font-weight: 600;
+  border-radius: 6px;
+  padding: 0.1rem 0.4rem;
+}
+.gate-tag.ok {
+  background: var(--green-light);
+  color: var(--green-dark);
+}
+.gate-tag.out {
+  background: #fdecea;
+  color: var(--danger);
+}
+.gate-saved-line {
+  color: var(--muted);
+  font-size: 0.88rem;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.gate-rows {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.gate-row-btn {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: var(--bg);
+  padding: 0.8rem 0.85rem;
+  font: inherit;
+  font-weight: 600;
+  color: var(--green-dark);
+  cursor: pointer;
+}
+.gate-row-btn + .gate-row-btn {
+  border-top: 1px solid var(--border);
+}
+.gate-row-btn:hover {
+  background: var(--green-light);
+}
+.gate-row-icon {
+  width: 1.4rem;
+  text-align: center;
+  font-size: 1.2rem;
+  line-height: 1;
+}
+.gate-row-chevron {
+  margin-left: auto;
+  font-size: 1.3rem;
+  color: var(--muted);
+}
 .gate-actions {
   display: flex;
   flex-direction: column;
@@ -642,9 +848,7 @@ a:hover {
 }
 
 .not-serviceable {
-  text-align: center;
-  max-width: 420px;
-  margin: 0 auto;
+  text-align: left;
 }
 .not-serviceable .big-emoji {
   font-size: 3rem;
@@ -698,6 +902,24 @@ a:hover {
 .site-footer a {
   color: #eafaf0;
 }
+.site-footer .footer-install {
+  margin-bottom: 0.6rem;
+}
+.site-footer .footer-install-btn {
+  background: none;
+  border: 1px solid #5d7a68;
+  border-radius: 999px;
+  color: #eafaf0;
+  cursor: pointer;
+  font: inherit;
+  padding: 0.35rem 0.9rem;
+}
+.site-footer .footer-install-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+.site-footer .install-steps {
+  color: #cdd8d1;
+}
 .site-footer .copyright {
   color: #94a79c;
 }
@@ -716,40 +938,96 @@ a:hover {
 .cart-pill {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.4rem;
   position: relative;
-  background: rgba(255, 255, 255, 0.16);
-  color: var(--on-primary);
+  /* Solid white on the green header: the one control that must never be missed. */
+  background: #fff;
+  color: var(--green-dark);
   border-radius: 999px;
-  padding: 0.3rem 0.7rem;
-  font-size: 0.85rem;
+  /* A comfortable thumb target (>= 44px tall). */
+  min-height: 44px;
+  padding: 0.4rem 0.95rem;
+  font-size: 0.95rem;
+  font-weight: 700;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
 }
 .cart-pill:hover {
-  background: rgba(255, 255, 255, 0.26);
-  color: var(--on-primary);
+  background: var(--green-light);
+  color: var(--green-dark);
 }
-.cart-pill .cart-label {
-  display: none;
-}
-@media (min-width: 480px) {
-  .cart-pill .cart-label {
-    display: inline;
-  }
+.cart-pill .cart-icon {
+  flex: none;
 }
 .cart-badge {
   position: absolute;
-  top: -6px;
-  right: -6px;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
+  top: -7px;
+  right: -7px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
   border-radius: 999px;
-  background: #fff;
-  color: var(--green-dark);
-  font-size: 0.72rem;
-  font-weight: 700;
+  background: #f5a300;
+  color: #1f1300;
+  border: 2px solid var(--green);
+  font-size: 0.75rem;
+  font-weight: 800;
   line-height: 18px;
   text-align: center;
+}
+
+/* ---- Sticky cart bar (phones) ----
+   Fixed to the bottom once the basket has something in it. Hidden from 768px up,
+   where the header's cart button stays in view. The spacer is the same height
+   as the bar so the footer and the last products are never covered; the safe-
+   area inset keeps it clear of the home indicator on notched phones. */
+.sticky-cart-bar,
+.sticky-cart-spacer {
+  display: none;
+}
+@media (max-width: 767px) {
+  .sticky-cart-spacer {
+    display: block;
+    height: calc(76px + env(safe-area-inset-bottom, 0px));
+  }
+  .sticky-cart-bar {
+    position: fixed;
+    left: 0.75rem;
+    right: 0.75rem;
+    bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
+    z-index: 30; /* above the page and header (20), below the location prompt (100) */
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    min-height: 52px;
+    padding: 0.55rem 1rem;
+    border-radius: 14px;
+    background: var(--green);
+    color: var(--on-primary);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+    text-decoration: none;
+  }
+  .sticky-cart-bar:hover {
+    color: var(--on-primary);
+  }
+  .sticky-cart-summary {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.2;
+  }
+  .sticky-cart-count {
+    font-size: 0.78rem;
+    opacity: 0.9;
+  }
+  .sticky-cart-total {
+    font-size: 1.05rem;
+    font-weight: 800;
+  }
+  .sticky-cart-cta {
+    font-size: 1rem;
+    font-weight: 800;
+    white-space: nowrap;
+  }
 }
 
 /* ---- Quantity stepper ---- */
@@ -804,37 +1082,84 @@ a:hover {
   gap: 0.75rem;
 }
 .cart-row {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 0.75rem;
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 0.85rem 1rem;
+  padding: 0.75rem;
+}
+.cart-thumb {
+  width: 64px;
+  height: 64px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--green-light);
+  font-size: 1.9rem;
+}
+.cart-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 .cart-row-info {
   display: flex;
   flex-direction: column;
   gap: 0.15rem;
-  flex: 1 1 200px;
+  min-width: 0;
 }
 .cart-row-name {
   font-weight: 600;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .cart-row-label {
   font-size: 0.85rem;
 }
-.cart-row-actions {
+.cart-row-side {
   display: flex;
-  align-items: center;
-  gap: 0.85rem;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.35rem;
 }
-.cart-row-total {
+/* The shelf price struck through beside what the customer pays, the way a shop
+   shelf shows a deal. Only drawn when the line is actually discounted. */
+.cart-row-price {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.4rem;
   font-weight: 700;
-  min-width: 4.5rem;
-  text-align: right;
 }
+.cart-row-mrp {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 0.85rem;
+}
+.cart-row-price .deal {
+  color: var(--green);
+}
+.cart-row-side .link-danger {
+  font-size: 0.8rem;
+}
+@media (max-width: 340px) {
+  .cart-row {
+    grid-template-columns: 56px minmax(0, 1fr);
+  }
+  .cart-thumb {
+    width: 56px;
+    height: 56px;
+  }
+  .cart-row-side {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+  }
+}
+
 .link-danger {
   background: none;
   border: none;
@@ -861,6 +1186,88 @@ a:hover {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
+  gap: 0.75rem;
+}
+/* ---- Bill summary (cart, checkout, order) ---- */
+.bill-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem 1.1rem;
+  margin: 1rem 0 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+.bill-title {
+  margin: 0 0 0.2rem;
+  font-size: 1.05rem;
+}
+.bill-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.bill-amount {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  color: var(--text);
+  font-weight: 600;
+}
+.bill-struck {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 0.9rem;
+}
+.bill-free {
+  color: var(--green);
+}
+.bill-total {
+  color: var(--text);
+  font-size: 1.1rem;
+  border-top: 1px solid var(--border);
+  padding-top: 0.7rem;
+}
+.savings-card {
+  background: var(--green-light);
+  border: 1px solid #cfe7d3;
+  border-radius: var(--radius);
+  padding: 0.85rem;
+  margin: 0 0 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+.savings-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+}
+.savings-head h2 {
+  margin: 0;
+  font-size: 1rem;
+  color: var(--text);
+}
+.savings-badge {
+  background: var(--green);
+  color: var(--on-primary);
+  font-weight: 700;
+  border-radius: 8px;
+  padding: 0.3rem 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+.savings-inner {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  background: var(--bg);
+  border-radius: 10px;
+  padding: 0.7rem 0.85rem;
+  font-variant-numeric: tabular-nums;
 }
 .cart-summary-row.total {
   font-size: 1.1rem;
@@ -939,6 +1346,20 @@ a:hover {
   font-size: 0.8rem;
   margin: 0;
 }
+.save-address-label .saved-address-picks {
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+.save-address-label .address-chip {
+  width: auto;
+  min-width: 5.5rem;
+}
+.save-address-label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.35rem;
+}
 .radio-row {
   display: flex;
   align-items: flex-start;
@@ -990,16 +1411,6 @@ a:hover {
 .otp-hint {
   font-size: 0.85rem;
 }
-.live-dot {
-  font-size: 0.75rem;
-  font-weight: 600;
-  color: var(--muted);
-  vertical-align: middle;
-}
-.live-dot.on {
-  color: var(--green-dark); /* dark tone stays readable on the light page bg */
-}
-
 .status-timeline {
   list-style: none;
   margin: 0.5rem 0;
@@ -1160,6 +1571,49 @@ a:hover {
   cursor: not-allowed;
 }
 
+/* Order-notification setting (account page). Reads as a settings row: copy on
+   the left, control on the right, inside the same .profile-card frame the
+   profile and address blocks use. Deliberately separate from .push-optin-*,
+   which is the ORDER page's centred, width-capped variant — borrowing it here
+   left the block centred inside a column of left-aligned cards. */
+.notify-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.notify-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  /* Wraps the button underneath rather than squeezing it once the row is
+     narrower than this — the phone layout. */
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+.notify-lead {
+  margin: 0;
+  font-size: 0.9rem;
+}
+.notify-sub,
+.notify-state {
+  margin: 0;
+  font-size: 0.8rem;
+}
+.notify-row .btn {
+  flex: 0 0 auto;
+  padding: 0.4rem 0.8rem;
+  font-size: 0.9rem;
+}
+.notify-toggle[aria-pressed='true'] {
+  border-color: var(--green);
+  color: var(--green-dark);
+}
+.notify-error {
+  margin: 0.6rem 0 0;
+}
+
 /* Inline profile-name editor (M4: edit display name) */
 .profile-card .field {
   display: flex;
@@ -1241,6 +1695,24 @@ a:hover {
 .order-history-actions .btn {
   padding: 0.4rem 0.8rem;
   font-size: 0.9rem;
+}
+/* "Show more (N older)" under the first five orders — centred and full-width
+   on a phone so it is a thumb target, not a link hiding in a corner. */
+.order-history-more {
+  display: flex;
+  justify-content: center;
+  margin: 0.25rem 0 0.5rem;
+}
+.order-history-more .btn {
+  width: 100%;
+  max-width: 320px;
+}
+/* "That's all N orders." — the list's end, so a customer who expanded it
+   knows there is nothing left rather than wondering where the button went. */
+.order-history-end {
+  text-align: center;
+  font-size: 0.85rem;
+  margin: 0.25rem 0 0.5rem;
 }
 
 /* Live order status stamps (F6) */
@@ -1376,7 +1848,7 @@ a:hover {
 /* Fixed-width digits so prices/quantities don't shift as values change. */
 .price,
 .mrp,
-.cart-row-total,
+.cart-row-price,
 .qty-value,
 .otp-code {
   font-variant-numeric: tabular-nums;
@@ -1571,6 +2043,85 @@ a:hover {
   }
 }
 
+/* ---- Install ("add to home screen") banner ----
+   Sitewide, dismissible, shown only where an install can actually happen
+   (see components/InstallPrompt.tsx). A direct flex child of body like the
+   header and the closed banner, so it sizes to its content and leaves the
+   sticky footer alone.
+   Built from the brand tokens rather than literal colours so it follows the
+   palette — including into a dark theme, if one is ever added at :root. */
+.install-prompt {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.7rem 1rem;
+  background: var(--green-light);
+  border-bottom: 1px solid var(--border);
+  color: var(--green-dark);
+}
+.install-prompt-icon {
+  font-size: 1.05rem;
+  line-height: 1.4;
+}
+.install-prompt-body {
+  flex: 1;
+  min-width: 0;
+}
+.install-prompt-text {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.45;
+  max-width: 62ch;
+}
+/* The iOS Share-sheet steps, revealed by "How?". */
+.install-steps {
+  margin: 0.5rem 0 0;
+  padding-left: 1.3rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+.install-steps li + li {
+  margin-top: 0.2rem;
+}
+.install-prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+/* Shorter than a full .btn: this is an aside next to the groceries, not a
+   call to action competing with "Add to cart". */
+.install-prompt-cta {
+  min-height: 36px;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.875rem;
+}
+.install-prompt-dismiss {
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  /* 44px touch target without 44px of visual weight. */
+  min-width: 44px;
+  min-height: 44px;
+  touch-action: manipulation;
+}
+.install-prompt-dismiss:hover {
+  color: var(--text);
+}
+/* Narrow phones: the CTA and the copy stop fitting on one row. */
+@media (max-width: 30rem) {
+  .install-prompt {
+    flex-wrap: wrap;
+  }
+  .install-prompt-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+
 /* Stands in for the UPI radio while online payment is off, so the payment
    section never looks like a single stray option. */
 .upi-soon {
@@ -1590,4 +2141,50 @@ a:hover {
 
 .price-change-list li + li {
   margin-top: 0.25rem;
+}
+
+/* ---- "Your rider is on the way" (order tracking) ----
+   Rendered by components/RiderLocation.tsx while the order is out for
+   delivery and the API is including the rider's position. The map is
+   optional (no Maps key → text only), so the card must read complete without
+   it: title, freshness, distance. */
+.rider-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.9rem 1rem;
+  margin: 1rem 0;
+}
+.rider-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.rider-card-title {
+  margin: 0;
+  font-size: 1rem;
+  color: var(--green-dark);
+}
+.rider-card-age {
+  font-size: 0.8rem;
+  /* Tabular digits so the ticking seconds don't make the line jitter. */
+  font-variant-numeric: tabular-nums;
+}
+.rider-card-distance {
+  margin: 0.3rem 0 0;
+}
+.rider-map {
+  width: 100%;
+  height: 240px;
+  border-radius: 8px;
+  margin-top: 0.75rem;
+  overflow: hidden;
+}
+.rider-map-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed var(--border);
 }

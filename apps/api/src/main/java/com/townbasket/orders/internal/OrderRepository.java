@@ -60,6 +60,152 @@ interface OrderRepository extends JpaRepository<OrderEntity, Long> {
             """, nativeQuery = true)
     List<AgentDeliveryRow> countDeliveredByAgentAndDay(@Param("since") Instant since);
 
+    /** Projection for {@link #summarizeAgentDeliveries(Long, Instant, Instant)}. Aggregates: never null. */
+    interface AgentDayRow {
+        long getDeliveries();
+        long getCodOrders();
+        BigDecimal getCodAmount();
+    }
+
+    /**
+     * One rider's deliveries in a time window: how many, how many were Pay on
+     * Delivery, and the cash those came to. The window is half-open
+     * ({@code from} inclusive, {@code to} exclusive) and is a store calendar
+     * day computed by the caller in IST — unlike
+     * {@link #countDeliveredByAgentAndDay}'s UTC date, this is the number a
+     * rider reconciles against the notes in their pocket at the end of a
+     * shift, so it has to be the day they lived.
+     *
+     * <p>Shape chosen for the rider's index: the outer scan is
+     * {@code idx_orders_agent_status} (one rider's DELIVERED orders — hundreds,
+     * not the store's fifty thousand), and the LATERAL picks each order's first
+     * DELIVERED event through {@code idx_order_events_delivered_at}
+     * index-only. MIN(at) for the same reason as the report above: a
+     * double-tapped confirm can commit two DELIVERED events, and the order must
+     * still count — and be paid — once.
+     *
+     * <p>{@code o.status = 'DELIVERED'} is implied by the event's existence
+     * (DELIVERED is terminal) and is there for the index, not for correctness.
+     */
+    @Query(value = """
+            SELECT COUNT(*)                                                    AS "deliveries",
+                   COUNT(*) FILTER (WHERE o.payment_method = 'COD')            AS "codOrders",
+                   COALESCE(SUM(o.total) FILTER (WHERE o.payment_method = 'COD'), 0) AS "codAmount"
+            FROM orders.orders o
+            JOIN LATERAL (
+                SELECT MIN(e.at) AS delivered_at
+                FROM orders.order_events e
+                WHERE e.order_id = o.id
+                  AND e.to_status = 'DELIVERED'
+            ) d ON TRUE
+            WHERE o.assigned_agent_id = :agentId
+              AND o.status = 'DELIVERED'
+              AND d.delivered_at >= :from
+              AND d.delivered_at <  :to
+            """, nativeQuery = true)
+    AgentDayRow summarizeAgentDeliveries(@Param("agentId") Long agentId,
+                                         @Param("from") Instant from,
+                                         @Param("to") Instant to);
+
+    /**
+     * The same tally for the WHOLE STORE in the window — every delivery in it,
+     * whichever rider made it, and all the Pay-on-Delivery cash together. This
+     * is the dispatcher's number: what the store took at the door today across
+     * everyone, which is what an ADMIN signing into the delivery app is asking
+     * for. It is not any one rider's reconciliation figure.
+     *
+     * <p>Deliberately not filtered on {@code assigned_agent_id} at all, so an
+     * order delivered with nobody assigned still counts in the store total.
+     * Those can only be historical now — DELIVERED requires an assignment — but
+     * cash that was taken belongs in the takings either way, and silently
+     * dropping it would make the total disagree with the till.
+     *
+     * <p>Without the agent predicate the outer scan is by status rather than
+     * {@code idx_orders_agent_status}; at one store's volume that is a small
+     * scan of DELIVERED orders, and the LATERAL still resolves each order's
+     * first DELIVERED event index-only. MIN(at) for the same double-tap reason.
+     */
+    @Query(value = """
+            SELECT COUNT(*)                                                    AS "deliveries",
+                   COUNT(*) FILTER (WHERE o.payment_method = 'COD')            AS "codOrders",
+                   COALESCE(SUM(o.total) FILTER (WHERE o.payment_method = 'COD'), 0) AS "codAmount"
+            FROM orders.orders o
+            JOIN LATERAL (
+                SELECT MIN(e.at) AS delivered_at
+                FROM orders.order_events e
+                WHERE e.order_id = o.id
+                  AND e.to_status = 'DELIVERED'
+            ) d ON TRUE
+            WHERE o.status = 'DELIVERED'
+              AND d.delivered_at >= :from
+              AND d.delivered_at <  :to
+            """, nativeQuery = true)
+    AgentDayRow summarizeAllDeliveries(@Param("from") Instant from,
+                                       @Param("to") Instant to);
+
+    /** Projection for {@link #salesReportRows}. One row per order ITEM line, never per order. */
+    interface SalesReportRow {
+        Instant getPlacedAt();
+        String getInvoiceNumber();
+        String getPublicCode();
+        String getCustomerName();
+        String getPhone();
+        String getHsnCode();
+        String getProductName();
+        String getLabel();
+        int getQty();
+        BigDecimal getUnitPrice();
+        BigDecimal getTaxableValue();
+        BigDecimal getGstRate();
+        BigDecimal getCgst();
+        BigDecimal getSgst();
+        BigDecimal getLineTotal();
+        String getPaymentMethod();
+        String getPaymentStatus();
+        String getStatus();
+    }
+
+    /**
+     * Admin GST sales report (line-level): every order-item line belonging to
+     * an order placed in the half-open window {@code [from, to)} whose order
+     * is NOT {@code CANCELLED} — invoiced or not, since the report is a GST
+     * filing aid over everything sold, not a re-statement of invoices already
+     * issued. {@code from}/{@code to} are store-day boundaries computed by the
+     * caller (see {@code OrderServiceImpl#startOfStoreDay}, mirrored in
+     * {@code SalesReportServiceImpl}), not raw calendar dates.
+     *
+     * <p>One row per line rather than per order because HSN code and GST rate
+     * are snapshotted per line and can differ within one order. Ordered by
+     * placement so an order's own lines stay adjacent in the export.
+     */
+    @Query(value = """
+            SELECT o.placed_at        AS "placedAt",
+                   o.invoice_number   AS "invoiceNumber",
+                   o.public_code      AS "publicCode",
+                   o.customer_name    AS "customerName",
+                   o.phone            AS "phone",
+                   oi.hsn_code        AS "hsnCode",
+                   oi.product_name    AS "productName",
+                   oi.label           AS "label",
+                   oi.qty             AS "qty",
+                   oi.unit_price      AS "unitPrice",
+                   oi.taxable_value   AS "taxableValue",
+                   oi.gst_rate        AS "gstRate",
+                   oi.cgst            AS "cgst",
+                   oi.sgst            AS "sgst",
+                   oi.line_total      AS "lineTotal",
+                   o.payment_method   AS "paymentMethod",
+                   o.payment_status   AS "paymentStatus",
+                   o.status           AS "status"
+            FROM orders.orders o
+            JOIN orders.order_items oi ON oi.order_id = o.id
+            WHERE o.placed_at >= :from
+              AND o.placed_at <  :to
+              AND o.status <> 'CANCELLED'
+            ORDER BY o.placed_at ASC, o.id ASC, oi.id ASC
+            """, nativeQuery = true)
+    List<SalesReportRow> salesReportRows(@Param("from") Instant from, @Param("to") Instant to);
+
     Optional<OrderEntity> findByIdempotencyKey(String idempotencyKey);
 
     Optional<OrderEntity> findByPublicToken(UUID publicToken);

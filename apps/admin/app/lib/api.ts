@@ -24,6 +24,7 @@ import type {
   AgentDeliveryStat,
   AdminVariant,
   AnalyticsSummary,
+  CustomerStats,
   AuthResponse,
   Category,
   DailySummary,
@@ -77,7 +78,7 @@ export class ApiError extends Error {
  * UI must drop to the login gate.
  */
 export class AuthRequiredError extends Error {
-  constructor(message = 'Session expired — please log in again.') {
+  constructor(message = 'Your session expired. Log in again.') {
     super(message);
     this.name = 'AuthRequiredError';
   }
@@ -274,7 +275,11 @@ async function authPost<T>(path: string, body: unknown): Promise<T> {
 
 // ---- Auth endpoints (contract §2, all PUBLIC) ------------------------------
 
-/** POST /auth/staff/login — email+password staff/admin login. 401 on bad creds. */
+/**
+ * POST /auth/staff/login — email+password staff/admin login. 401 on bad creds;
+ * 429 once this ACCOUNT has failed too many passwords in the backend's window
+ * (a correct password clears that count), with `Retry-After` on the response.
+ */
 export function staffLogin(
   email: string,
   password: string,
@@ -341,8 +346,8 @@ export function transitionOrder(
 }
 
 /**
- * POST /admin/catalog/images — upload a product photo, returning the stored
- * URL to save as the product's `imageUrl`.
+ * POST /admin/catalog/images — upload a product or category photo, returning
+ * the stored URL to save as that item's `imageUrl`.
  *
  * Sends multipart rather than JSON, so this cannot go through `apiMutate`: the
  * Content-Type header must be left unset for `fetch` to add the multipart
@@ -350,7 +355,7 @@ export function transitionOrder(
  * rotating-refresh retry — an upload is slow enough that a token expiring
  * mid-request is a realistic way to lose one.
  */
-export async function uploadProductImage(file: File): Promise<{ url: string }> {
+export async function uploadCatalogImage(file: File): Promise<{ url: string }> {
   const url = buildUrl('/admin/catalog/images');
 
   const run = async (): Promise<Response> => {
@@ -382,6 +387,77 @@ export async function uploadProductImage(file: File): Promise<{ url: string }> {
   }
   if (!res.ok) throw await errorFromResponse(res, url);
   return (await res.json()) as { url: string };
+}
+
+/**
+ * Saves a blob response to disk via a throwaway object URL + programmatic
+ * anchor click — the only way to trigger a browser download for a response
+ * that (unlike `ProductsPanel`'s static CSV template) came from an
+ * authenticated fetch, so it can't be a plain `<a href>`.
+ */
+function saveBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+/** GET a binary export and return it as a Blob, with the same auth-retry dance as `uploadCatalogImage`. */
+async function fetchBlob(path: string, query?: Record<string, unknown>): Promise<Blob> {
+  const url = buildUrl(path, query);
+
+  const run = async (): Promise<Response> => {
+    try {
+      return await fetch(url, {
+        method: 'GET',
+        headers: withAuthHeader({}),
+        cache: 'no-store',
+      });
+    } catch (cause) {
+      throw new ApiError(0, url, `Network error reaching API: ${String(cause)}`);
+    }
+  };
+
+  let res = await run();
+  if (res.status === 401) {
+    const refreshed = await tryRefresh();
+    if (!refreshed) throw new AuthRequiredError();
+    res = await run();
+    if (res.status === 401) {
+      clearAuth();
+      throw new AuthRequiredError();
+    }
+  }
+  if (!res.ok) throw await errorFromResponse(res, url);
+  return await res.blob();
+}
+
+/**
+ * Downloads the GST sales report (one row per order-item line, all
+ * non-cancelled orders in the inclusive date range) as an .xlsx or .pdf and
+ * saves it to disk. `from`/`to` are `YYYY-MM-DD`.
+ */
+export async function exportSalesReport(
+  from: string,
+  to: string,
+  format: 'xlsx' | 'pdf',
+): Promise<void> {
+  const blob = await fetchBlob('/admin/orders/reports/sales', { from, to, format });
+  saveBlob(blob, `sales-report-${from}-to-${to}.${format}`);
+}
+
+/**
+ * Downloads the full inventory valuation (every stock row, cost price x
+ * on-hand, with a grand-total row) as an .xlsx and saves it to disk.
+ */
+export async function exportInventoryValuation(): Promise<void> {
+  const blob = await fetchBlob('/admin/inventory/stock/export');
+  const today = new Date().toISOString().slice(0, 10);
+  saveBlob(blob, `inventory-valuation-${today}.xlsx`);
 }
 
 /**
@@ -467,6 +543,8 @@ export interface CategoryCreateRequest {
   slug?: string;
   sortOrder?: number;
   imageUrl?: string | null;
+  /** Blank/null: auto-filled by transliteration. */
+  nameKn?: string | null;
 }
 
 /** Request body for updating a category (slug is immutable after create). */
@@ -474,6 +552,8 @@ export interface CategoryUpdateRequest {
   name: string;
   sortOrder?: number;
   imageUrl?: string | null;
+  /** An explicit value always wins; blank keeps the stored one unless `name` changed. */
+  nameKn?: string | null;
 }
 
 /** A variant payload sent when creating a product (inline) or a variant. */
@@ -706,6 +786,14 @@ export function getTopProducts(
   return apiFetch<TopProduct[]>('/admin/analytics/top-products', { storeId, days, limit });
 }
 
+/**
+ * GET /admin/analytics/customers — customer accounts in total, new in the last
+ * N days, and how many have ordered once / more than once.
+ */
+export function getCustomerStats(storeId = 1, days = 30): Promise<CustomerStats> {
+  return apiFetch<CustomerStats>('/admin/analytics/customers', { storeId, days });
+}
+
 /** GET /admin/analytics/low-stock — variants at or below their low-stock threshold. */
 export function getLowStockItems(storeId = 1): Promise<LowStockItem[]> {
   return apiFetch<LowStockItem[]>('/admin/analytics/low-stock', { storeId });
@@ -779,4 +867,50 @@ export function getStaff(): Promise<StaffMember[]> {
  */
 export function resetUserPassword(id: number, newPassword: string): Promise<null> {
   return apiMutate<null>('POST', `/admin/users/${encodeURIComponent(id)}/password`, { newPassword });
+}
+
+// ---- staff push alerts --------------------------------------------------------
+
+/** What the deployment supports: the VAPID key, or `enabled: false` when unset. */
+export interface PushConfig {
+  enabled: boolean;
+  publicKey: string | null;
+}
+
+/** The shape `PushSubscription.toJSON()` produces. */
+export interface PushSubscriptionPayload {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}
+
+/** GET /notifications/push-config — public; `enabled: false` when no VAPID keys. */
+export function getPushConfig(): Promise<PushConfig> {
+  return apiFetch<PushConfig>('/notifications/push-config');
+}
+
+/**
+ * POST /notifications/subscriptions with `audience: 'STAFF'` — register this
+ * browser for store-wide order alerts (a new order, a failed delivery). Stored
+ * against the signed-in staff account; the API refuses it for anyone else.
+ */
+export async function subscribeStaffToPush(
+  subscription: PushSubscriptionPayload,
+): Promise<void> {
+  await apiMutate<null>('POST', '/notifications/subscriptions', {
+    ...subscription,
+    audience: 'STAFF',
+  });
+}
+
+/**
+ * DELETE /notifications/subscriptions — authorised by the endpoint URL itself
+ * (an unguessable capability the browser minted), so no token is needed.
+ */
+export async function unsubscribeFromPush(endpoint: string): Promise<void> {
+  await fetch(buildUrl('/notifications/subscriptions'), {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ endpoint }),
+    cache: 'no-store',
+  });
 }

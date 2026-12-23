@@ -11,10 +11,11 @@ import {
   getHsnSuggestions,
   updateProduct,
   updateVariant,
-  uploadProductImage,
+  uploadCatalogImage,
   serverMessage,
   type VariantWriteRequest,
 } from '@/app/lib/api';
+import { IMAGE_URL_HINT, imageUrlRejected } from '@/app/lib/imageUrl';
 import type { AdminProduct, Category, HsnSuggestion } from '@/app/lib/types';
 import { ListSkeleton } from './Skeleton';
 
@@ -77,6 +78,28 @@ function variantRowValid(r: VariantRow): boolean {
   );
 }
 
+/**
+ * The pricing rule the server enforces, checked here so it can be reported at
+ * the row it is about.
+ *
+ * <p>The API refuses MRP below the selling price with a clear sentence, and the
+ * form used to show it — but in the banner at the foot of the form, which on a
+ * product with several variants does not say WHICH one is wrong. The server
+ * cannot say either: its message names the rule, not the variant, and on create
+ * every variant is sent in one POST. Checking it here is what makes the message
+ * placeable, and it saves a round trip that was always going to be refused.
+ *
+ * <p>Returns null when the rule does not apply (either field blank or
+ * unparseable) — being incomplete is not the same as being wrong, and
+ * {@link variantRowValid} already covers that.
+ */
+function mrpBelowSellingPrice(r: VariantRow): boolean {
+  const sell = toNumber(r.sellingPrice);
+  const mrp = toNumber(r.mrp);
+  if (r.mrp.trim() === '' || sell === null || mrp === null) return false;
+  return mrp < sell;
+}
+
 function rowToWrite(r: VariantRow): VariantWriteRequest {
   return {
     label: r.label.trim(),
@@ -121,11 +144,19 @@ export default function ProductForm({
   // Product fields.
   const [name, setName] = useState('');
   const [nameKn, setNameKn] = useState('');
+  // The Kannada name as loaded, so an untouched field can be told apart from
+  // one staff actually edited (see the update call).
+  const loadedNameKn = useRef('');
   const [slug, setSlug] = useState('');
   const [categoryId, setCategoryId] = useState<number | ''>('');
   const [description, setDescription] = useState('');
   const [vegMarker, setVegMarker] = useState(true);
   const [imageUrl, setImageUrl] = useState('');
+  // The last picture our own server gave us (an upload, or the saved product).
+  // The preview shows only this, never text typed or pasted into the field, so
+  // nothing from the input reaches the <img> and a pasted link is previewed once
+  // it has been saved.
+  const [serverImageUrl, setServerImageUrl] = useState('');
   // Image upload runs on its own, before the product is saved: it returns a URL
   // that then travels with the form like any pasted one. That is what lets a
   // brand-new product carry a photo — there is no product id to attach it to
@@ -139,17 +170,18 @@ export default function ProductForm({
     setImageBusy(true);
     setImageError(null);
     try {
-      const { url } = await uploadProductImage(file);
+      const { url } = await uploadCatalogImage(file);
       setImageUrl(url);
+      setServerImageUrl(url);
     } catch (err) {
       if (err instanceof AuthRequiredError) {
-        setImageError('Session expired — please log in again.');
+        setImageError('Your session expired. Log in again.');
       } else {
         // The API explains precisely what it refused and why ("Only JPEG and
         // PNG…", "larger than 6 MB…", "upload isn't set up…"), and each needs a
         // different action from the person holding the file.
         setImageError(
-          serverMessage(err) ?? 'Could not upload that image. Please try again.',
+          serverMessage(err) ?? 'Couldn’t upload that image. Try again.',
         );
       }
     } finally {
@@ -205,11 +237,13 @@ export default function ProductForm({
         if (cancelled) return;
         setName(p.name);
         setNameKn(p.nameKn ?? '');
+        loadedNameKn.current = p.nameKn ?? '';
         setSlug(p.slug);
         setCategoryId(p.categoryId);
         setDescription(p.description ?? '');
         setVegMarker(p.vegMarker);
         setImageUrl(p.imageUrl ?? '');
+        setServerImageUrl(p.imageUrl ?? '');
         setAvailable(p.available);
         setFeatured(p.featured);
         setHsnCode(p.hsnCode ?? '');
@@ -221,7 +255,7 @@ export default function ProductForm({
       } catch (err) {
         if (cancelled) return;
         if (err instanceof AuthRequiredError) onAuthExpired();
-        else setLoadError('Could not load this product. Go back and retry.');
+        else setLoadError('Couldn’t load this product. Go back and retry.');
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -264,7 +298,11 @@ export default function ProductForm({
     [variants],
   );
 
+  const imageRejected = imageUrlRejected(imageUrl);
+  const previewUrl =
+    serverImageUrl !== '' && imageUrl.trim() === serverImageUrl ? serverImageUrl : null;
   const canSubmit =
+    !imageRejected &&
     !busy &&
     !loading &&
     name.trim().length > 0 &&
@@ -277,17 +315,28 @@ export default function ProductForm({
         (r.label.trim() === '' &&
           r.sellingPrice.trim() === '' &&
           r.costPrice.trim() === ''),
-    );
+    ) &&
+    // …and none may price MRP under the selling price. The reason is rendered
+    // under the offending row, so a disabled Save is never unexplained.
+    !variants.some(mrpBelowSellingPrice);
 
   function mapError(err: unknown): string {
-    if (err instanceof AuthRequiredError) return 'Session expired — please log in again.';
+    if (err instanceof AuthRequiredError) return 'Your session expired. Log in again.';
     if (err instanceof ApiError) {
       if (err.status === 409) return 'A product with that name or slug already exists.';
-      if (err.status === 400 || err.status === 422)
-        return 'Some fields were rejected by the server. Re-check and try again.';
-      if (err.status === 0) return 'Could not reach the server. Check your connection.';
+      if (err.status === 400 || err.status === 422) {
+        // The server's own message names the actual problem ("MRP must be
+        // greater than or equal to the selling price", a bad GST rate, a blank
+        // label). Re-stating it as "some fields were rejected" threw that away
+        // and left staff to find the offending field by trial and error.
+        return (
+          serverMessage(err) ??
+          'Some fields were rejected by the server. Re-check and try again.'
+        );
+      }
+      if (err.status === 0) return 'Couldn’t reach the server. Check your connection.';
     }
-    return 'Could not save the product. Please try again.';
+    return 'Couldn’t save the product. Try again.';
   }
 
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
@@ -325,7 +374,13 @@ export default function ProductForm({
         // 1) Product's own fields (idempotent PUT — safe to repeat).
         await updateProduct(id, {
           name: name.trim(),
-          nameKn: nameKn.trim() === '' ? null : nameKn.trim(),
+          // Only an edited value counts as hand-written. Echoing back the
+          // stored name would read as explicit and stop the server
+          // re-transliterating it when the English name changes.
+          nameKn:
+            nameKn.trim() === '' || nameKn.trim() === loadedNameKn.current.trim()
+              ? null
+              : nameKn.trim(),
           categoryId,
           description: description.trim() === '' ? null : description.trim(),
           vegMarker,
@@ -420,7 +475,8 @@ export default function ProductForm({
                 placeholder="ಆಟೋ-ಭರ್ತಿ"
               />
               <span className="field-hint neutral">
-                Leave blank to auto-fill by transliteration.
+                Leave as it is to auto-fill by transliteration, refreshed
+                whenever the English name changes.
               </span>
             </label>
 
@@ -466,10 +522,10 @@ export default function ProductForm({
                 />
                 {imageBusy && <span className="field-hint neutral">Uploading…</span>}
               </div>
-              {imageUrl ? (
+              {previewUrl ? (
                 /* eslint-disable-next-line @next/next/no-img-element */
                 <img
-                  src={imageUrl}
+                  src={previewUrl}
                   alt=""
                   className="image-upload-preview"
                   onError={(e) => {
@@ -479,8 +535,8 @@ export default function ProductForm({
                   }}
                 />
               ) : null}
-              {imageError ? (
-                <span className="field-hint error">{imageError}</span>
+              {imageError || imageRejected ? (
+                <span className="field-hint error">{imageError ?? IMAGE_URL_HINT}</span>
               ) : (
                 <span className="field-hint neutral">
                   JPEG or PNG. Large photos are resized automatically — upload
@@ -618,10 +674,11 @@ export default function ProductForm({
                   (row.label.trim() !== '' ||
                     row.sellingPrice.trim() !== '' ||
                     row.costPrice.trim() !== '');
+                const badPricing = mrpBelowSellingPrice(row);
                 return (
                   <div
                     key={idx}
-                    className={`pf-variant-row ${invalid ? 'invalid' : ''}`}
+                    className={`pf-variant-row ${invalid || badPricing ? 'invalid' : ''}`}
                   >
                     <label className="login-field pf-v-label">
                       Label
@@ -700,6 +757,11 @@ export default function ProductForm({
                     >
                       Remove
                     </button>
+                    {badPricing && (
+                      <p className="pf-v-error" role="alert">
+                        MRP must be greater than or equal to the selling price.
+                      </p>
+                    )}
                   </div>
                 );
               })}

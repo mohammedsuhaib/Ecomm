@@ -14,9 +14,6 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
-    environment:
-      # Consumed by the Caddyfile's {env.QA_BASIC_AUTH_HASH} placeholder.
-      QA_BASIC_AUTH_HASH: ${QA_BASIC_AUTH_HASH:?set QA_BASIC_AUTH_HASH in .env (caddy hash-password)}
     ports:
       - "80:80"
       - "443:443"
@@ -62,6 +59,9 @@ services:
       - JWT_SECRET=${JWT_SECRET:?set JWT_SECRET in .env (>=32 random bytes)}
       - APP_CORS_ALLOWED_ORIGINS=https://qa.town-basket.com,https://qa-admin.town-basket.com,https://qa-delivery.town-basket.com
       - CATALOG_TRANSLITERATION_ENABLED=true
+      # Swagger UI + /v3/api-docs are off by default (production); QA keeps them,
+      # as it did before. QA is reachable only below HTTP (tailnet).
+      - SPRINGDOC_ENABLED=true
       # Phone-OTP verifier. Leave TOWNBASKET_IDENTITY_FIREBASE_PROJECT_ID OUT of
       # .env (the default) and QA keeps the offline fake, which accepts only
       # dev:<10-digit-phone>. Set it to the Firebase projectId to run the REAL
@@ -115,6 +115,13 @@ services:
     environment:
       # SSR-side URL (container-to-container).
       INTERNAL_API_BASE_URL: http://api:8080/api/v1
+      # Keep QA out of search results. The Caddyfile already sends
+      # X-Robots-Tag: noindex for every QA host; this makes the app say the
+      # same thing itself — robots.txt answers "Disallow: /", the sitemap is
+      # empty and every page carries a noindex tag. Two locks, because a copy
+      # of the shop's whole catalogue showing up in Google under a qa- hostname
+      # would compete with the real one.
+      SEO_NOINDEX: "true"
     expose:
       - "3000"
     depends_on:
@@ -151,7 +158,10 @@ services:
   # Log shipper to Grafana Cloud. OFF unless COMPOSE_PROFILES=monitoring is set
   # in .env (see .env.example). Streams logs out; stores nothing on the droplet.
   alloy:
-    image: grafana/alloy:latest
+    # Pinned: this agent runs unattended on the droplet, and `latest`
+    # means a silent major upgrade can break log shipping on a day
+    # nobody is looking at Grafana. Bump deliberately.
+    image: grafana/alloy:${ALLOY_VERSION:-v1.19.2}
     profiles: ["monitoring"]
     restart: unless-stopped
     command:

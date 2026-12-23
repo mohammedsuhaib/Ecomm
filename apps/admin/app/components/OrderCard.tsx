@@ -9,12 +9,29 @@ import {
   transitionOrder,
 } from '@/app/lib/api';
 import { formatRupees, formatTime } from '@/app/lib/format';
-import { STATUS_LABELS, canCancel, nextStatus } from '@/app/lib/status';
+import {
+  STATUS_LABELS,
+  actionNeeded,
+  awaitsRiderPickup,
+  cancelInfo,
+  canCancel,
+  nextStatus,
+} from '@/app/lib/status';
 import type { DeliveryAgent, Order } from '@/app/lib/types';
 
 function agentLabel(a: DeliveryAgent): string {
   return a.name || a.email || `Agent #${a.id}`;
 }
+
+/**
+ * Why a delivery cannot be recorded without a rider, phrased as the next
+ * action. The delivery and any cash collected are booked against the rider, so
+ * an unassigned delivery is money the store thinks it has with nobody holding
+ * it — which is why the API refuses rather than accepting it quietly.
+ */
+const NO_RIDER_FOR_DELIVERY =
+  'Assign a rider before marking this delivered. The delivery and any cash '
+  + 'collected are recorded against them. Pick one from Rider above.';
 
 /**
  * One order in the admin queue: customer/contact/address/items/total, plus
@@ -43,13 +60,25 @@ export default function OrderCard({
   const [otp, setOtp] = useState('');
 
   const next = nextStatus(order.status);
+  // Glows while the queue is waiting on staff for this order.
+  const needsAction = actionNeeded(order);
   const terminal = order.status === 'DELIVERED' || order.status === 'CANCELLED';
+  // The goods have left the shop. Assigning a rider here is recording who is
+  // holding them, not handing out a new job — so an off-duty rider stays
+  // selectable, which the API allows for exactly this state. Without it an
+  // order whose rider went off duty before anyone marked it delivered could
+  // not be assigned, and DELIVERED requires an assignment: the only remaining
+  // transition would be cancelling a delivery that actually happened.
+  const goodsAreOut =
+    order.status === 'OUT_FOR_DELIVERY' || order.status === 'DELIVERY_FAILED';
   // Why the bag came back — the rider's reason from the latest failed attempt.
   // It is the one input staff need to choose between re-dispatch and cancel.
   const failureReason =
     order.status === 'DELIVERY_FAILED'
       ? [...order.timeline].reverse().find((e) => e.toStatus === 'DELIVERY_FAILED')?.note ?? null
       : null;
+  // Who cancelled it, for a cancelled order.
+  const cancelled = cancelInfo(order);
   const assignedAgent =
     agents.find((a) => a.id === order.assignedAgentId) ?? null;
   // The roster is active riders only, so an order still held by a rider who has
@@ -72,7 +101,7 @@ export default function OrderCard({
       onUpdated(updated);
     } catch (err) {
       if (err instanceof AuthRequiredError) {
-        setError('Session expired — please log in again.');
+        setError('Your session expired. Log in again.');
       } else {
         // The server says WHY the rider can't take it — deactivated, or gone
         // off duty since the list loaded — and "try again" would be wrong
@@ -80,7 +109,7 @@ export default function OrderCard({
         // roster so the name that was just refused stops being offered.
         const reason = serverMessage(err);
         if (reason) onAgentsStale?.();
-        setError(reason ?? 'Could not update the assignment. Please try again.');
+        setError(reason ?? 'Couldn’t update the assignment. Try again.');
       }
     } finally {
       setBusy(false);
@@ -101,7 +130,7 @@ export default function OrderCard({
       setOtp('');
     } catch (err) {
       if (err instanceof AuthRequiredError) {
-        setError('Session expired — please log in again.');
+        setError('Your session expired. Log in again.');
       } else if (
         err instanceof ApiError &&
         (err.status === 400 || err.status === 422)
@@ -110,13 +139,21 @@ export default function OrderCard({
         // terms ("Illegal transition PACKING -> CONFIRMED"), and the way staff
         // reach it is a card that went stale behind them — which "refresh and
         // try again" answers and the server's own wording does not.
+        //
+        // DELIVERED now has TWO ways to be refused, and the card can tell them
+        // apart from what it already knows rather than by reading the server's
+        // sentence: with no rider assigned the server refuses before it ever
+        // compares the code, so blaming the delivery code would send staff back
+        // to the customer to re-read a number that was right all along.
         setError(
           next === 'DELIVERED'
-            ? 'Incorrect delivery code. Please re-check with the customer.'
+            ? order.assignedAgentId == null
+              ? NO_RIDER_FOR_DELIVERY
+              : 'Incorrect delivery code. Check with the customer again.'
             : 'That transition was rejected. Refresh and try again.',
         );
       } else {
-        setError('Could not update the order. Please try again.');
+        setError('Couldn’t update the order. Try again.');
       }
     } finally {
       setBusy(false);
@@ -125,6 +162,13 @@ export default function OrderCard({
 
   function onAdvanceClick() {
     if (next === 'DELIVERED') {
+      // Say it before asking for the code, not after: the server refuses an
+      // unassigned order regardless of the code, so prompting first would have
+      // staff read six digits off a customer's phone for nothing.
+      if (order.assignedAgentId == null) {
+        setError(NO_RIDER_FOR_DELIVERY);
+        return;
+      }
       setOtpPrompt(true);
       return;
     }
@@ -155,9 +199,9 @@ export default function OrderCard({
       onUpdated(updated);
     } catch (err) {
       if (err instanceof AuthRequiredError) {
-        setError('Session expired — please log in again.');
+        setError('Your session expired. Log in again.');
       } else {
-        setError('Could not cancel the order. Please try again.');
+        setError('Couldn’t cancel the order. Try again.');
       }
     } finally {
       setBusy(false);
@@ -165,14 +209,22 @@ export default function OrderCard({
   }
 
   return (
-    <article className={`order-card status-${order.status}`}>
+    <article
+      className={`order-card status-${order.status}${
+        needsAction ? ` needs-action needs-action-${needsAction}` : ''
+      }`}
+    >
       <header className="order-card-head">
         <div>
           <span className="order-id">#{order.publicCode}</span>
           <span className="order-time">{formatTime(order.placedAt)}</span>
         </div>
         <span className={`status-badge status-${order.status}`}>
-          {STATUS_LABELS[order.status]}
+          {cancelled
+            ? cancelled.by === 'customer'
+              ? 'Cancelled by customer'
+              : 'Cancelled by store'
+            : STATUS_LABELS[order.status]}
         </span>
       </header>
 
@@ -182,10 +234,33 @@ export default function OrderCard({
         <span className="muted">{order.address.line}</span>
       </div>
 
+      {cancelled?.reason && (
+        <p className="order-cancel-reason" role="status">
+          <strong>Reason given:</strong> {cancelled.reason}
+        </p>
+      )}
+
       {failureReason && (
         <p className="order-fail-reason" role="status">
           <strong>Couldn&apos;t deliver:</strong> {failureReason}
-          <span className="muted"> — stock is still reserved; re-dispatch, or cancel once the goods are back.</span>
+          <span className="muted"> Stock is still reserved. Send it out again, or cancel once the goods are back.</span>
+        </p>
+      )}
+
+      {/* Packed and bagged, waiting on the counter. Say whose move it is: the
+          rider's app marks it collected, which is what starts the customer's
+          live map and delivery code. Staff still have the button for the day a
+          rider's phone is flat, so the note explains what it records rather
+          than hiding it. */}
+      {awaitsRiderPickup(order.status) && (
+        <p className="order-awaiting-pickup" role="status">
+          <strong>Ready for the rider to collect.</strong>
+          <span className="muted">
+            {' '}
+            {order.assignedAgentId == null
+              ? 'Assign a rider above. They pick it up from their own app.'
+              : 'They mark it picked up in the delivery app; use the button below only if you are sending it out for them.'}
+          </span>
         </p>
       )}
 
@@ -216,8 +291,14 @@ export default function OrderCard({
             )}
             {agents.map((a) => {
               // Off duty = the rider's own switch. Keep them visible (so staff
-              // see who exists) but not selectable; the server refuses anyway.
-              const offDuty = a.onDuty === false && a.id !== order.assignedAgentId;
+              // see who exists) but not selectable while a new job could land
+              // on someone who has gone home — the server refuses that too.
+              // Once the goods are out it is a record, not a job, so it is
+              // allowed on both sides (see goodsAreOut).
+              const offDuty =
+                a.onDuty === false
+                && a.id !== order.assignedAgentId
+                && !goodsAreOut;
               return (
                 <option key={a.id} value={a.id} disabled={offDuty}>
                   {agentLabel(a)}{offDuty ? ' (off duty)' : ''}
@@ -301,7 +382,12 @@ export default function OrderCard({
                   ? 'Re-dispatch'
                   : order.status === 'PLACED'
                     ? 'Confirm order'
-                    : `Mark ${STATUS_LABELS[next]}`}
+                    : awaitsRiderPickup(order.status)
+                      // Not "Mark Out for delivery": from here the normal move
+                      // is the rider's own, so staff pressing this are
+                      // recording a hand-over they did themselves.
+                      ? 'Handed to rider'
+                      : `Mark ${STATUS_LABELS[next]}`}
             </button>
           ) : (
             <span className="muted">

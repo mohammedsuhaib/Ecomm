@@ -16,8 +16,10 @@ import { formatDateTime, formatRupees } from '@/app/lib/format';
 import { lineDisplayName } from '@/app/lib/productName';
 import { useAuth } from '@/app/components/AuthProvider';
 import { useCartActions } from '@/app/components/CartProvider';
-import { loadLastOrder } from '@/app/lib/lastOrder';
+import { clearLastOrder, loadLastOrder } from '@/app/lib/lastOrder';
+import BillSummary from '@/app/components/BillSummary';
 import PushOptIn from '@/app/components/PushOptIn';
+import RiderLocation from '@/app/components/RiderLocation';
 import type { Order, OrderStatus } from '@/app/lib/types';
 
 // Display order + labels for the live status timeline (CANCELLED handled apart).
@@ -25,6 +27,7 @@ const STATUS_FLOW: OrderStatus[] = [
   'PLACED',
   'CONFIRMED',
   'PACKING',
+  'READY_FOR_DELIVERY',
   'OUT_FOR_DELIVERY',
   'DELIVERED',
 ];
@@ -35,6 +38,7 @@ const STATUS_EMOJI: Record<OrderStatus, string> = {
   PLACED: '✅',
   CONFIRMED: '✅',
   PACKING: '📦',
+  READY_FOR_DELIVERY: '🛍️',
   OUT_FOR_DELIVERY: '🛵',
   DELIVERY_FAILED: '⚠️',
   DELIVERED: '🎉',
@@ -56,6 +60,7 @@ const HEADLINE_KEY = {
   PLACED: 'headlinePlaced',
   CONFIRMED: 'headlineConfirmed',
   PACKING: 'headlinePacking',
+  READY_FOR_DELIVERY: 'headlineReadyForDelivery',
   OUT_FOR_DELIVERY: 'headlineOutForDelivery',
   DELIVERY_FAILED: 'headlineDeliveryFailed',
   DELIVERED: 'headlineDelivered',
@@ -115,9 +120,6 @@ export default function OrderPage({ params }: { params: { id: string } }) {
   // Ticks once a second while the self-cancel window is open so the countdown
   // and the button's visibility stay live.
   const [nowMs, setNowMs] = useState(() => Date.now());
-  // 'connecting' until the first successful read; then 'live' (SSE open) or
-  // 'polling' (SSE unavailable but we're still refreshing every few seconds).
-  const [conn, setConn] = useState<'connecting' | 'live' | 'polling'>('connecting');
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   // Once we've successfully loaded the order, clear the local cart exactly once.
   const cartCleared = useRef(false);
@@ -141,6 +143,16 @@ export default function OrderPage({ params }: { params: { id: string } }) {
         // building — and re-stamped the note, so the cart then greeted them
         // with "Your order is placed" instead of their shopping.
         if (loadLastOrder()?.token === next.trackingToken) reset();
+      }
+      // On EVERY update, not just the first: a cancellation can arrive later
+      // over the live stream (the shop cancelled while this page was open) as
+      // well as from the customer's own cancel button. Either way the note
+      // that greets them in the cart as "Your order is placed — track it" is
+      // now wrong, so drop it here, where the cancellation is first known.
+      // CartEmptyState re-checks the server too, for the case where this page
+      // was never open to see it.
+      if (next.status === 'CANCELLED' && loadLastOrder()?.token === next.trackingToken) {
+        clearLastOrder();
       }
     },
     [reset],
@@ -210,21 +222,19 @@ export default function OrderPage({ params }: { params: { id: string } }) {
     };
 
     // Steady polling fallback so the customer keeps getting updates even if SSE
-    // never opens or stays silent.
-    setConn((c) => (c === 'live' ? c : 'polling'));
+    // never opens or stays silent. It runs unconditionally: the stream only ever
+    // makes updates quicker, never the difference between working and not.
     pollTimer = setInterval(refetch, 6000);
 
     if (typeof EventSource !== 'undefined') {
       try {
         es = new EventSource(orderStreamUrl(String(streamId)));
-        es.onopen = () => setConn('live');
         es.addEventListener('status', refetch); // backend pushes NAMED "status" events
         es.onmessage = refetch; // also handle any unnamed events
-        es.onerror = () => {
-          // Browser auto-reconnects EventSource; meanwhile keep polling so we
-          // stay current.
-          setConn((c) => (c === 'live' ? 'polling' : c));
-        };
+        // No onerror handler: the browser auto-reconnects an EventSource that
+        // dropped, and the poll above covers the gap either way. Nothing is
+        // shown to the customer about the transport, so there is no state to
+        // keep in step with it.
       } catch {
         /* polling already covers updates */
       }
@@ -430,25 +440,14 @@ export default function OrderPage({ params }: { params: { id: string } }) {
         </div>
       )}
 
+      {/* Where the rider is, while they are on the way. Renders nothing unless
+          the order carries a fresh position (the API gates that — see the
+          component); the poll above keeps it moving. */}
+      <RiderLocation order={order} />
+
       <section>
         <h2 className="section-title">
-          {t('orderStatusHeading')}{' '}
-          <span
-            className={`live-dot ${conn === 'live' ? 'on' : ''}`}
-            title={
-              conn === 'live'
-                ? t('connLiveTitle')
-                : conn === 'polling'
-                  ? t('connPollingTitle')
-                  : t('connConnectingTitle')
-            }
-          >
-            {conn === 'live'
-              ? `● ${t('connLive')}`
-              : conn === 'polling'
-                ? `↻ ${t('connUpdating')}`
-                : `○ ${t('connConnecting')}`}
-          </span>
+          {t('orderStatusHeading')}
           {lastUpdated && (
             <span className="muted" style={{ fontSize: '0.75rem', marginLeft: '0.5rem' }}>
               {t('lastUpdated', {
@@ -509,19 +508,27 @@ export default function OrderPage({ params }: { params: { id: string } }) {
                   {t('itemLine', { label: item.label, qty: item.qty })}
                 </span>
               </span>
-              <span>{formatRupees(item.lineTotal)}</span>
+              <span className="cart-row-price">
+                {item.mrp != null && item.mrp > item.unitPrice && (
+                  <s className="cart-row-mrp">
+                    {formatRupees(Math.round(item.mrp * item.qty * 100) / 100)}
+                  </s>
+                )}
+                <strong
+                  className={item.mrp != null && item.mrp > item.unitPrice ? 'deal' : undefined}
+                >
+                  {formatRupees(item.lineTotal)}
+                </strong>
+              </span>
             </li>
           ))}
         </ul>
+        <BillSummary
+          subtotal={order.subtotal}
+          savings={order.savings ?? 0}
+          total={order.total}
+        />
         <div className="cart-summary">
-          <div className="cart-summary-row">
-            <span>{t('subtotal')}</span>
-            <span>{formatRupees(order.subtotal)}</span>
-          </div>
-          <div className="cart-summary-row total">
-            <span>{t('total')}</span>
-            <strong>{formatRupees(order.total)}</strong>
-          </div>
           {order.totalTax > 0 && (
             <div className="cart-summary-row">
               <span className="muted">

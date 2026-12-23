@@ -5,8 +5,9 @@ import com.townbasket.inventory.StockLevelDto;
 import com.townbasket.shared.BusinessRuleException;
 import com.townbasket.shared.PagedResponse;
 import com.townbasket.shared.ResourceNotFoundException;
-import java.math.BigDecimal;
 import java.util.List;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -19,6 +20,12 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 @Transactional
 class AdminInventoryServiceImpl implements AdminInventoryService {
+
+    private static final Logger log = LoggerFactory.getLogger(AdminInventoryServiceImpl.class);
+
+    // Single-store MVP (see StockLevelEntity/StockLevelRepository javadoc) — the
+    // valuation export has no store selector, so it uses the one store there is.
+    private static final long DEFAULT_STORE_ID = 1L;
 
     private final StockLevelRepository stockLevels;
     private final StockMovementRepository movements;
@@ -112,6 +119,37 @@ class AdminInventoryServiceImpl implements AdminInventoryService {
     }
 
     @Override
+    @Transactional(readOnly = true)
+    public byte[] exportValuationXlsx() {
+        // Same native-SQL cross-schema join as listStockLevels above (this is
+        // how the inventory module already reads catalog display fields —
+        // ApplicationModules.verify() only inspects Java references, so a SQL
+        // join here introduces no module dependency). cost_price is the one
+        // extra catalog column this export needs.
+        String sql = """
+                SELECT
+                  p.name        AS product_name,
+                  pv.label      AS variant_label,
+                  sl.on_hand    AS on_hand,
+                  pv.cost_price AS cost_price
+                FROM inventory.stock_levels sl
+                JOIN catalog.product_variants pv ON pv.id = sl.variant_id
+                JOIN catalog.products p          ON p.id  = pv.product_id
+                WHERE sl.store_id = :storeId
+                ORDER BY p.name, pv.label
+                """;
+        List<InventoryValuationRow> rows = jdbc.query(
+                sql,
+                new MapSqlParameterSource("storeId", DEFAULT_STORE_ID),
+                (rs, n) -> new InventoryValuationRow(
+                        rs.getString("product_name"),
+                        rs.getString("variant_label"),
+                        rs.getInt("on_hand"),
+                        rs.getBigDecimal("cost_price")));
+        return InventoryValuationXlsxGenerator.generate(rows);
+    }
+
+    @Override
     public void correctStock(Long storeId, Long variantId, int newOnHand, String reason) {
         // These messages are shown verbatim to store staff in the admin UI, so
         // they read as sentences and never leak a request field name.
@@ -133,11 +171,17 @@ class AdminInventoryServiceImpl implements AdminInventoryService {
                             + "Cancel or fulfil those orders before lowering the count this far.");
         }
 
-        int delta = newOnHand - entity.getOnHand();
+        int previousOnHand = entity.getOnHand();
+        int delta = newOnHand - previousOnHand;
         if (delta == 0) return;
 
         stockLevels.setOnHand(storeId, variantId, newOnHand);
         String movReason = (reason != null && !reason.isBlank() ? reason : "physical count") + " [correction Δ" + delta + "]";
         movements.save(new StockMovementEntity(variantId, delta, movReason));
+        // A human overriding the system's count. The movement row is the
+        // permanent record; this is so an unexplained stock swing can be found
+        // in the log next to whatever else happened at that moment.
+        log.info("Stock corrected at store {}: variant {} {} -> {} (Δ{}), reason: {}",
+                storeId, variantId, previousOnHand, newOnHand, delta, movReason);
     }
 }
