@@ -1,0 +1,19 @@
+apps/storefront/app/components/SearchBar.tsx
+  s_501bae5dfd931e::t_718a0ab0a4330b 9,17-20,69,72-76,183
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.20",
+  "base_commit_sha": "89e02b0d16c823bce22707568df9cb4a3d691f09",
+  "prompts": {},
+  "sessions": {
+    "s_501bae5dfd931e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "53330add-373d-4fd3-b0c2-507d31d16cd9",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "Mohammed Suhaib <mohammed.suhaib@boomi.com>"
+    }
+  }
+}
