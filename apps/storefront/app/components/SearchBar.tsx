@@ -6,7 +6,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useLocale, useTranslations } from 'next-intl';
 import { searchProducts } from '@/app/lib/api';
 import { productDisplayName } from '@/app/lib/productName';
-import { displayVariant } from '@/app/lib/variants';
+import { cheapestBuyableVariant } from '@/app/lib/variants';
 import type { Product } from '@/app/lib/types';
 import PriceTag from './PriceTag';
 import ProductThumb from './ProductThumb';
@@ -14,6 +14,10 @@ import ProductThumb from './ProductThumb';
 const MIN_CHARS = 2;
 const DEBOUNCE_MS = 250;
 const MAX_SUGGESTIONS = 6;
+// ponytail: out-of-stock matches are dropped here, so fetch extra to still fill
+// the list. A term with 24+ sold-out top matches shows nothing; filter in the
+// search API if that happens.
+const FETCH_SIZE = 24;
 
 /**
  * Search box with product suggestions. Submitting navigates to /search?q=…
@@ -62,10 +66,14 @@ export default function SearchBar() {
     // Aborting on the next keystroke stops a slow reply overwriting a newer one.
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      searchProducts(term, 0, MAX_SUGGESTIONS, {}, { signal: controller.signal })
+      searchProducts(term, 0, FETCH_SIZE, {}, { signal: controller.signal })
         .then((page) => {
           if (controller.signal.aborted) return;
-          setItems(page.content);
+          setItems(
+            page.content
+              .filter((p) => cheapestBuyableVariant(p))
+              .slice(0, MAX_SUGGESTIONS),
+          );
           setActive(-1);
         })
         .catch(() => {
@@ -172,7 +180,7 @@ export default function SearchBar() {
           onMouseDown={(e) => e.preventDefault()}
         >
           {items.map((p, i) => {
-            const variant = displayVariant(p);
+            const variant = cheapestBuyableVariant(p);
             return (
               <li key={p.id} {...option(i)}>
                 <Link href={hrefs[i]} tabIndex={-1} onClick={close}>
